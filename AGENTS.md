@@ -1,0 +1,69 @@
+# AGENTS.md — ShopSearch-Agent 项目上下文与协作规范
+
+> 本文件用于云端 **Antigravity Remote Agents** 或任意新会话启动时自动继承项目背景、当前进度与工程约束。
+
+---
+
+## 1. 项目定位
+
+- **项目名称**：`ShopSearch-Agent`（《基于多轮强化学习 GRPO 的消费决策多跳搜索与规划 Agent》）
+- **目标岗位**：面向 **阿里 / 字节 / 京东 / 百度 / 小红书** 的 **业务 Agent 算法岗**（覆盖搜推意图理解与混合召回、电商导购与硬约束规划、Agentic RL 后训练与线上 ROI 成本优化）。
+- **开源借鉴底座**：
+  - RL 训练引擎：`OpenPipe/ART`（参考 `ART•E` 多轮 SQLite 检索 + GRPO 范式）+ `Unsloth / vLLM`
+  - 沙盒与评测设计：`ShoppingBench` / `TravelPlanner` / `tau2-bench`（硬约束程序校验 + `pass^k` 稳定性）
+  - 理念对照：`Search-R1`（Observation Token Masking）、`microsoft/agent-lightning`（执行与训练解耦）
+
+---
+
+## 2. 算力资源与云端协作方式
+
+- 用户拥有 **3 个 Google AI Pro（Colab Pro）账号**（T4 / L4 / A100）。
+- **代码与算力解耦**：所有核心逻辑保持为本仓库内的干净 Python 模块；Colab 仅运行薄启动 Notebook（`notebooks/*.ipynb`），挂载 Google Drive 持久化 Checkpoint、轨迹和评测日志。
+- **3 账号并行分工**（详见 `docs/01_architecture_and_roadmap.md`）：
+  - Account 1：Rollout 轨迹采集 & `eval.jsonl` 多次采样（`pass^3`）
+  - Account 2：`v2` SFT/RFT 冷启动 → `v3` 多轮在线 GRPO 主线训练
+  - Account 3：Reward Shaping 与超参消融实验
+
+---
+
+## 3. 当前进度（交接快照）
+
+- **Step 0（RL 精简底座与 Colab 模板）**：已完成文档与启动模板
+  - `docs/00_rl_core_for_agents.md`
+  - `docs/01_architecture_and_roadmap.md`
+  - `notebooks/00_colab_art_smoke_test.ipynb`
+- **Step 1（离线 SQLite 沙盒 + 确定性 RLVR Verifier）**：**已完成并通过验证**
+  - `src/shopsearch_agent/sandbox/`：`schema.py`（SQLite + 中文 unigram/bigram 分词）、`seed_data.py`（4 品类 72 商品、20 避坑雷品、4 缺货陷阱、12 优惠券、216 社区笔记、14 用户画像）、`tools.py`（6 大业务工具、中文 BM25、结算精算引擎、OpenAI Function Calling Schema、Trace 记录）
+  - `src/shopsearch_agent/eval/`：`tasks.py`（easy/medium/hard 三层 100% 可解任务生成）、`verifier.py`（多维硬约束校验、塑形 Reward `[-1.5, 1.0]`、Badcase 标签归因、无偏 `pass^k`）
+  - `scripts/init_sandbox.py`、`scripts/demo_oracle_eval.py`、`tests/test_sandbox_and_verifier.py`
+  - **已验证指标**：`unittest` **7/7 通过**；`eval.jsonl`（80 题）上 **Oracle `pass^1 = 100.0%`（Reward `1.0000`）** vs **Naive `pass^1 = 22.5%`（Reward `0.3575`）**。
+- **下一步（Step 2 — 尚未开始）**：
+  - 先向用户确认用来跑 `v0 Baseline` 的模型接口（如 OpenAI 兼容 API，或 Colab 上 Qwen-3B/4B vLLM）；
+  - 实现多轮 ReAct/Function Calling Agent Runner、自动跑通 `eval.jsonl`、生成 Badcase 归因报告，并采集标准化轨迹 JSONL 供 Step 3（`OpenPipe/ART` + Unsloth SFT/RFT → 多轮 GRPO）使用；
+  - Step 4 实现 Contextual Bandit 动态路由，输出「效果-成本-延迟」帕累托曲线。
+
+---
+
+## 4. 工程规则与防踩坑
+
+1. **零外部依赖原则（Step 1）**：`src/shopsearch_agent/sandbox/` 与 `eval/` 核心模块仅使用 Python 标准库；新增训练/API 依赖分别记录在 `requirements-local.txt` 与 `requirements-colab.txt`。
+2. **UTF-8 编码**：读写 JSON/JSONL/Markdown/`.ipynb` 时一律显式指定 `encoding="utf-8"`。
+3. **防信息泄露红线**：`search_products` 和 `get_product_detail` **绝不能** 返回 `is_pitfall` 或 `pitfall_reason`（只能通过 `search_notes` 发现）。
+4. **防 Reward Hacking**：修改 `verifier.py` 后必须同步检查反例测试，保留 `retrieved_note_ids` 核验与服务端独立重算 `evaluate_checkout`。
+5. **生成数据不入库**：`data/sandbox.db` 与 `data/tasks/*.jsonl` 已加入 `.gitignore`，通过脚本确定性重建。
+6. **教学沟通习惯**：用户同时在通过这个仓库学习 Agent 算法设计；讲解改动时尽量按 **“设计动机 → 核心代码 → 面试怎么讲”** 组织，避免冗长逐行念代码。
+
+---
+
+## 5. 常用验证命令
+
+```bash
+# 运行单元测试
+python -m unittest discover -s tests -v
+
+# 重建离线沙盒与 train/eval 任务集 (240 / 80)
+python scripts/init_sandbox.py
+
+# 验证 Oracle vs Naive 评测区分度
+python scripts/demo_oracle_eval.py
+```

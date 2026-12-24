@@ -1,0 +1,16 @@
+# Google Colab Pro (T4 / L4 / A100) GPU training dependencies
+# Note: Install carefully inside Colab according to the CUDA / PyTorch version.
+# Recommended: install unsloth first or follow OpenPipe/ART official Colab install snippet.
+#
+# Reference commands in Colab:
+#   pip install -U pip
+#   pip install openpipe-art
+#   # or for standalone Unsloth + TRL GRPO:
+#   pip install unsloth trl datasets accelerate vllm
+
+openpipe-art
+unsloth
+trl>=0.15
+vllm
+datasets>=3.0
+accelerate>=1.0

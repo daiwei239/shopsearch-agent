@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing & caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Environment & secrets
+.env
+.env.local
+
+# Generated sandbox data & artifacts
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/tasks/*.jsonl
+outputs/
+checkpoints/
+logs/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

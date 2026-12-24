@@ -1,0 +1,88 @@
+# ShopSearch-Agent：基于多轮强化学习（GRPO）的消费决策多跳搜索与规划 Agent
+
+本项目是面向 **阿里 / 字节 / 京东 / 百度 / 小红书** 等大厂**业务 Agent 算法岗**（搜推、电商导购、智能搜索、Agentic RL 方向）的端到端实战仓库。
+
+核心定位：**不空刷传统 RL 玩具环境，围绕一个“贴近真实业务、可验证（RLVR）、可跑通多轮 GRPO、能产出完整消融曲线”的主项目，把强化学习理论、Agent 工程算法、评测归因与线上 ROI 全部串起来。**
+
+---
+
+## 一、项目解决什么真实业务问题？
+
+模拟 **「电商导购 + 社区种草避坑 + 优惠券精算 + 个性化画像」** 复合消费决策场景：
+
+- **单跳搜商品会踩雷**：部分商品结构化字段（价格、评分、标签）看起来很好，但**真正的避坑信息/缺陷仅出现在社区笔记中**；
+- **隐藏用户偏好需要查画像**：高难度请求只说“按我平时习惯/避开我踩雷的成分”，必须先调用 `get_user_profile`；
+- **多商品预算需要精算满减**：必须调用 `list_coupons` + `calc_checkout` 遵守品类券/全品类券门槛和叠加规则；
+- **防幻觉引用核验**：所有推荐结论必须引用**真实检索到的**社区笔记 ID，禁止编造商品或笔记。
+
+---
+
+## 二、目录结构
+
+```text
+强化学习/
+├── README.md                              # 总路线图与实验记录总表
+├── pyproject.toml                         # 包配置与 pytest 设置
+├── requirements-local.txt                 # 本地可选依赖（Step 1 纯标准库可运行）
+├── requirements-colab.txt                 # Colab Pro GPU 训练依赖说明
+├── docs/
+│   ├── 00_rl_core_for_agents.md           # Step 0：业务 Agent 视角精简 RL 底座笔记
+│   └── 01_architecture_and_roadmap.md     # 架构图、工具规范、Verifier 设计与 3 账号 Colab 策略
+├── notebooks/
+│   └── 00_colab_art_smoke_test.ipynb      # Step 0：Colab Pro 冒烟测试 & OpenPipe/ART 适配模板
+├── src/shopsearch_agent/
+│   ├── sandbox/
+│   │   ├── schema.py                      # SQLite 表结构 + 中文 unigram/bigram 分词
+│   │   ├── seed_data.py                   # 72 款商品 / 避坑雷品 / 优惠券 / 200+ 社区笔记 / 用户画像
+│   │   └── tools.py                       # 6 大业务工具 + 中文 BM25 + 结算引擎 + OpenAI Schema
+│   └── eval/
+│       ├── tasks.py                       # Easy/Medium/Hard 三层可解性保障任务生成器
+│       └── verifier.py                    # 确定性 RLVR Verifier + Reward Shaping + pass^k + 坏例归因
+├── scripts/
+│   ├── init_sandbox.py                    # 一键构建 data/sandbox.db 与 train/eval 任务集
+│   └── demo_oracle_eval.py                # Oracle vs 朴素 Baseline 对比验证脚本
+├── tests/
+│   └── test_sandbox_and_verifier.py       # 沙盒、BM25、结算数学、任务可解性与 Verifier 单元测试
+└── data/                                  # 运行 init_sandbox.py 后本地生成（已 gitignore）
+```
+
+---
+
+## 三、五步推进路线图
+
+| 阶段 | 状态 | 核心目标 | 关键产出 |
+| :--- | :---: | :--- | :--- |
+| **Step 0** RL 底座 + Colab 链路 | 进行中 | 吃透 MDP/POMDP → PG → PPO → GRPO + Observation Masking；打通 Colab Pro + Drive 持久化 | `docs/00_rl_core_for_agents.md`、`notebooks/00_colab_art_smoke_test.ipynb` |
+| **Step 1** 离线沙盒 + Eval-First | **已完成** | 搭建毫秒级 SQLite 电商/笔记双库沙盒、6 工具、320 道保证可解任务与确定性 Verifier | `src/shopsearch_agent/`、`scripts/`、`tests/` |
+| **Step 2** 推理期业务算法优化 | 待开始 | 接入 API/小模型跑 `v0 Baseline` 并归因 Badcase；依次叠加 Query 改写、混合召回、Memory、自修复 | `v0 → v1` 消融表，划清“工程解 vs RL 解”边界 |
+| **Step 3** 数据飞轮 + 多轮 GRPO | 待开始 | 基于 `OpenPipe/ART` + Unsloth 在 3 个 Colab Pro 并行跑 SFT/RFT 冷启动 → 多轮在线 GRPO + Reward 消融 | Reward 与 `pass^3` 上升曲线（3B/4B 小模型逼近大模型） |
+| **Step 4** Bandit 动态路由 | 待开始 | Contextual Bandit 按复杂度动态分发「规则/小模型」vs「GRPO Agent/强模型」 | 效果-成本-延迟帕累托前沿图与总结报告 |
+
+---
+
+## 四、快速开始（Windows PowerShell）
+
+Step 1 核心代码仅依赖 **Python 标准库**，无需额外安装即可直接运行：
+
+```powershell
+# 1. 运行单元测试
+python -m unittest discover -s tests -v
+
+# 2. 生成离线沙盒数据库与 train/eval 任务集 (240 训练 / 80 评测)
+python scripts/init_sandbox.py
+
+# 3. 对比 Oracle 最优解 vs 朴素 Baseline（验证多跳与避坑区分度）
+python scripts/demo_oracle_eval.py
+```
+
+---
+
+## 五、实验记录总表（待后续实验回填）
+
+| 版本 | 方案说明 | 模型 | `pass^1` | `pass^3` | Avg Reward | Avg Tool Calls | Avg Cost / 题 | 主要 Badcase |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `v0` | Base ReAct / FC Baseline | — | — | — | — | — | — | — |
+| `v1` | + Query 改写 / 混合召回 / 画像护栏 | — | — | — | — | — | — | — |
+| `v2` | 轨迹筛选 + SFT / RFT 冷启动 | Qwen-3B/4B | — | — | — | — | — | — |
+| `v3` | 多轮在线 GRPO（RLVR + 步数惩罚） | Qwen-3B/4B | — | — | — | — | — | — |
+| `v4` | + Contextual Bandit 动态路由 | 混合路由 | — | — | — | — | — | — |
