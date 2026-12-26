@@ -37,9 +37,15 @@
   - `src/shopsearch_agent/eval/`：`tasks.py`（easy/medium/hard 三层 100% 可解任务生成）、`verifier.py`（多维硬约束校验、塑形 Reward `[-1.5, 1.0]`、Badcase 标签归因、无偏 `pass^k`）
   - `scripts/init_sandbox.py`、`scripts/demo_oracle_eval.py`、`tests/test_sandbox_and_verifier.py`
   - **已验证指标**：`unittest` **7/7 通过**；`eval.jsonl`（80 题）上 **Oracle `pass^1 = 100.0%`（Reward `1.0000`）** vs **Naive `pass^1 = 22.5%`（Reward `0.3575`）**。
-- **下一步（Step 2 — 尚未开始）**：
-  - 先向用户确认用来跑 `v0 Baseline` 的模型接口（如 OpenAI 兼容 API，或 Colab 上 Qwen-3B/4B vLLM）；
-  - 实现多轮 ReAct/Function Calling Agent Runner、自动跑通 `eval.jsonl`、生成 Badcase 归因报告，并采集标准化轨迹 JSONL 供 Step 3（`OpenPipe/ART` + Unsloth SFT/RFT → 多轮 GRPO）使用；
+- **Step 2（多轮 Agent Runner + 基线评测与轨迹采集）**：**代码已完成，待 Colab vLLM 实跑 `v0 Baseline`**
+  - `src/shopsearch_agent/agent/`：`prompts.py`（`v0` 朴素基线与 `v1` 多步核查 Prompt）、`parser.py`（`<think>` 剥离、Hermes `<tool_call>` XML 兜底、多策略 JSON 解析）、`client.py`（零依赖 OpenAI 兼容 HTTP 客户端 + 重试）、`runner.py`（多轮 ReAct/Function Calling 循环、轨迹结构与 `max_turns` 兜底）
+  - `src/shopsearch_agent/eval/report.py`（轨迹 JSONL 读写、`pass^k` / 分难度 / 工具覆盖率 / Badcase 归因报告渲染、`export_rft_trajectories` RFT 过滤导出）
+  - `scripts/run_eval.py`（批量评测 CLI，支持 `--workers`、`--resume`、`--disable-thinking`、`--export-rft`）
+  - `notebooks/01_colab_v0_baseline_eval.ipynb`（Colab Pro 一键拉仓库 + 启动 `Qwen2.5-3B-Instruct` / `Qwen3-4B` vLLM + 冒烟 / `v0` / `v1` `pass^3` 评测）
+  - `tests/test_agent_runner_and_report.py`（离线 Mock 单元测试）
+- **下一步**：
+  - 在 Colab Pro 运行 `notebooks/01_colab_v0_baseline_eval.ipynb`，获取 `v0 Baseline` 与 `v1 Workflow` 真实 `eval.jsonl` 报告与 Badcase 分布；
+  - 采集 `train.jsonl` 合格轨迹进入 Step 3（`OpenPipe/ART` + Unsloth SFT/RFT 冷启动 → 多轮在线 GRPO）；
   - Step 4 实现 Contextual Bandit 动态路由，输出「效果-成本-延迟」帕累托曲线。
 
 ---
@@ -66,4 +72,7 @@ python scripts/init_sandbox.py
 
 # 验证 Oracle vs Naive 评测区分度
 python scripts/demo_oracle_eval.py
+
+# 查看批量评测 CLI 参数（Step 2）
+python scripts/run_eval.py --help
 ```
