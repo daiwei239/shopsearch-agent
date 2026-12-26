@@ -72,6 +72,7 @@ def compute_report_summary(trajectories: list[EpisodeTrajectory]) -> dict[str, A
             "pass_k": {},
             "avg_reward": 0.0,
             "avg_tool_calls": 0.0,
+            "avg_guardrail_interventions": 0.0,
             "avg_turns": 0.0,
             "avg_total_tokens": 0.0,
             "avg_latency_ms": 0.0,
@@ -86,6 +87,7 @@ def compute_report_summary(trajectories: list[EpisodeTrajectory]) -> dict[str, A
     max_trials, pass_k = _compute_pass_k_map(trajectories)
     avg_reward = sum(float(t.verification.get("reward", 0.0)) for t in trajectories) / n
     avg_calls = sum(int(t.metrics.get("num_tool_calls", len(t.tool_calls))) for t in trajectories) / n
+    avg_guardrails = sum(int(t.metrics.get("guardrail_interventions", 0)) for t in trajectories) / n
     avg_turns = sum(int(t.metrics.get("num_turns", 0)) for t in trajectories) / n
     avg_tokens = sum(int(t.metrics.get("total_tokens", 0)) for t in trajectories) / n
     avg_latency = sum(float(t.metrics.get("latency_ms", 0.0)) for t in trajectories) / n
@@ -176,6 +178,7 @@ def compute_report_summary(trajectories: list[EpisodeTrajectory]) -> dict[str, A
         "pass_k": pass_k,
         "avg_reward": round(avg_reward, 4),
         "avg_tool_calls": round(avg_calls, 2),
+        "avg_guardrail_interventions": round(avg_guardrails, 2),
         "avg_turns": round(avg_turns, 2),
         "avg_total_tokens": round(avg_tokens, 1),
         "avg_latency_ms": round(avg_latency, 1),
@@ -221,6 +224,8 @@ def render_markdown_report(
     lines.append(f"| 平均 Reward | {summary['avg_reward']:.4f} |")
     lines.append(f"| JSON 格式解析率 | {summary['format_parse_rate'] * 100:.1f}% |")
     lines.append(f"| 平均工具调用次数 | {summary['avg_tool_calls']:.2f} |")
+    if float(summary.get("avg_guardrail_interventions", 0.0)) > 0.0:
+        lines.append(f"| 平均护栏干预次数 | {summary['avg_guardrail_interventions']:.2f} |")
     lines.append(f"| 平均对话轮数 | {summary['avg_turns']:.2f} |")
     lines.append(f"| 平均 Total Tokens | {summary['avg_total_tokens']:.1f} |")
     lines.append(f"| 平均端到端延迟 (ms) | {summary['avg_latency_ms']:.1f} |")

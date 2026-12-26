@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from shopsearch_agent.agent.client import LLMResponse
 from shopsearch_agent.agent.parser import extract_xml_tool_calls, parse_recommendation
-from shopsearch_agent.agent.runner import AgentRunner
+from shopsearch_agent.agent.runner import AgentRunner, _truncate_tool_payload
 from shopsearch_agent.eval.report import (
     compute_report_summary,
     export_rft_trajectories,
@@ -383,6 +384,223 @@ class TestAgentRunnerAndReport(unittest.TestCase):
             rec = json.loads(rft_lines[0])
             self.assertEqual(rec["task_id"], easy_task.task_id)
             self.assertIsInstance(rec["messages"], list)
+
+    def test_guardrails_format_repair_recovers(self) -> None:
+        easy_task = next(t for t in self.tasks if t.difficulty == "easy")
+        ref = easy_task.reference_solution
+        pid = ref["recommended_product_ids"][0]
+        cids = list(ref["applied_coupon_ids"])
+
+        client = MockChatClient(
+            [
+                # Turn 1: retrieve product & checkout so only format fails
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        _tc("p1", "get_product_detail", {"product_id": pid}),
+                        _tc("c1", "calc_checkout", {"product_ids": [pid], "coupon_ids": cids}),
+                    ],
+                    total_tokens=80,
+                ),
+                # Turn 2: non-JSON final reply -> guardrail triggers format repair nudge
+                LLMResponse(content=f"我推荐 {pid}，价格很划算！", total_tokens=40),
+                # Turn 3: repaired valid JSON
+                LLMResponse(
+                    content=json.dumps(
+                        {
+                            "recommended_product_ids": [pid],
+                            "applied_coupon_ids": cids,
+                            "cited_note_ids": [],
+                            "reported_final_price": ref["reported_final_price"],
+                            "rationale": "已修复为标准 JSON",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    total_tokens=60,
+                ),
+            ]
+        )
+        runner = AgentRunner(
+            client=client,
+            model_name="mock-qwen",
+            prompt_version="v1",
+            policy_name="v1_harness",
+            enable_guardrails=True,
+            max_guardrail_retries=2,
+        )
+        traj = runner.run_episode(self.conn, easy_task)
+        self.assertTrue(traj.parse_ok)
+        self.assertTrue(traj.verification["passed"], f"Violations: {traj.verification['violations']}")
+        self.assertEqual(traj.metrics["guardrail_interventions"], 1)
+        self.assertTrue(traj.metrics["enable_guardrails"])
+        self.assertIn("JSON", traj.messages[6]["content"])
+
+    def test_guardrails_missing_profile_notes_checkout_recovers(self) -> None:
+        hard_task = next(t for t in self.tasks if t.difficulty == "hard")
+        ref = hard_task.reference_solution
+        pids = list(ref["recommended_product_ids"])
+        cids = list(ref["applied_coupon_ids"])
+        cited_nids = [
+            str(
+                self.conn.execute(
+                    "SELECT note_id FROM notes WHERE product_id = ? LIMIT 1;", (pid,)
+                ).fetchone()["note_id"]
+            )
+            for pid in pids
+        ]
+
+        premature_final = json.dumps(
+            {
+                "recommended_product_ids": pids,
+                "applied_coupon_ids": cids,
+                "cited_note_ids": [],
+                "reported_final_price": ref["reported_final_price"],
+                "rationale": "先直接给结论",
+            },
+            ensure_ascii=False,
+        )
+        complete_final = json.dumps(
+            {
+                "recommended_product_ids": pids,
+                "applied_coupon_ids": cids,
+                "cited_note_ids": cited_nids,
+                "reported_final_price": ref["reported_final_price"],
+                "rationale": "已补查画像、笔记和结算价",
+            },
+            ensure_ascii=False,
+        )
+
+        # Case A: retry cap prevents infinite loop when model keeps submitting prematurely
+        cap_client = MockChatClient(
+            [
+                LLMResponse(content="", tool_calls=[_tc(f"d_{i}", "get_product_detail", {"product_id": pid}) for i, pid in enumerate(pids)]),
+                LLMResponse(content=premature_final),  # triggers intervention #1 (profile)
+                LLMResponse(content=premature_final),  # triggers intervention #2 (profile)
+                LLMResponse(content=premature_final),  # cap hit (max_guardrail_retries=2) -> terminates
+            ]
+        )
+        cap_runner = AgentRunner(
+            client=cap_client,
+            model_name="mock-qwen",
+            prompt_version="v1",
+            enable_guardrails=True,
+            max_guardrail_retries=2,
+            max_turns=10,
+        )
+        cap_traj = cap_runner.run_episode(self.conn, hard_task)
+        self.assertEqual(cap_traj.metrics["guardrail_interventions"], 2)
+        self.assertFalse(cap_traj.verification["passed"])
+        self.assertIn("MISSED_USER_PROFILE", cap_traj.verification["badcase_tags"])
+
+        # Case B: model obeys each nudge (profile -> notes -> checkout) and passes
+        recover_client = MockChatClient(
+            [
+                LLMResponse(content="", tool_calls=[_tc(f"d_{i}", "get_product_detail", {"product_id": pid}) for i, pid in enumerate(pids)]),
+                LLMResponse(content=premature_final),  # nudge #1: missing profile
+                LLMResponse(content="", tool_calls=[_tc("u1", "get_user_profile", {"user_id": hard_task.user_id})]),
+                LLMResponse(content=premature_final),  # nudge #2: missing notes check
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        _tc(f"n_{i}", "search_notes", {"query": "避坑 实测", "product_id": pid, "limit": 3})
+                        for i, pid in enumerate(pids)
+                    ],
+                ),
+                LLMResponse(content=premature_final),  # nudge #3: missing calc_checkout / citations
+                LLMResponse(content="", tool_calls=[_tc("ck", "calc_checkout", {"product_ids": pids, "coupon_ids": cids})]),
+                LLMResponse(content=complete_final),
+            ]
+        )
+        recover_runner = AgentRunner(
+            client=recover_client,
+            model_name="mock-qwen",
+            prompt_version="v1",
+            enable_guardrails=True,
+            max_guardrail_retries=4,
+            max_turns=12,
+        )
+        rec_traj = recover_runner.run_episode(self.conn, hard_task)
+        self.assertEqual(rec_traj.metrics["guardrail_interventions"], 3)
+        self.assertTrue(rec_traj.verification["passed"], f"Violations: {rec_traj.verification['violations']}")
+
+    def test_tool_output_truncation_preserves_valid_json(self) -> None:
+        big_payload = {
+            "count": 20,
+            "products": [
+                {"product_id": f"P{i:03d}", "name": f"超长商品名称测试_{i}_" * 5, "price": 100 + i}
+                for i in range(20)
+            ],
+        }
+        truncated = _truncate_tool_payload(big_payload, max_chars=260)
+        self.assertLessEqual(len(truncated), 260)
+        parsed = json.loads(truncated)
+        self.assertTrue(parsed["truncated"])
+        self.assertLess(len(parsed["products"]), 20)
+
+        # Tiny max_chars still yields valid JSON within budget
+        tiny = _truncate_tool_payload(big_payload, max_chars=20)
+        self.assertLessEqual(len(tiny), 20)
+        self.assertIsInstance(json.loads(tiny), dict)
+
+    def test_compare_runs_script_renders_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            r0 = tmp_path / "run_v0"
+            r1 = tmp_path / "run_v1"
+            r0.mkdir()
+            r1.mkdir()
+            (r0 / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "policy_name": "v0_baseline",
+                        "model": "Qwen/Qwen2.5-3B-Instruct",
+                        "prompt_version": "v0",
+                        "pass_k": {"pass^1": 0.25},
+                        "avg_reward": 0.31,
+                        "format_parse_rate": 0.80,
+                        "avg_tool_calls": 1.5,
+                        "avg_guardrail_interventions": 0.0,
+                        "avg_total_tokens": 900.0,
+                        "badcase_attribution": [{"tag": "PICKED_PITFALL_ITEM", "count": 40}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (r1 / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "policy_name": "v1_harness",
+                        "model": "Qwen/Qwen2.5-3B-Instruct",
+                        "prompt_version": "v1",
+                        "pass_k": {"pass^1": 0.65, "pass^3": 0.45},
+                        "avg_reward": 0.72,
+                        "format_parse_rate": 0.98,
+                        "avg_tool_calls": 5.2,
+                        "avg_guardrail_interventions": 0.8,
+                        "avg_total_tokens": 1850.0,
+                        "badcase_attribution": [{"tag": "OVER_BUDGET", "count": 12}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            out_md = tmp_path / "comparison.md"
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "compare_runs.py"), str(tmp_path), "--out", str(out_md)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            table = out_md.read_text(encoding="utf-8")
+            self.assertIn("v0_baseline", table)
+            self.assertIn("v1_harness", table)
+            self.assertIn("25.0%", table)
+            self.assertIn("45.0%", table)
+            self.assertIn("PICKED_PITFALL_ITEM", table)
+            self.assertIn("OVER_BUDGET", table)
 
 
 if __name__ == "__main__":

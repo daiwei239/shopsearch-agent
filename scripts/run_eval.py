@@ -74,6 +74,23 @@ def parse_args() -> argparse.Namespace:
         help="Pass chat_template_kwargs.enable_thinking=False (useful for Qwen3 non-thinking mode).",
     )
     parser.add_argument(
+        "--guardrails",
+        action="store_true",
+        help="Enable observable-only pre-submit harness guardrails (format, profile, notes, checkout).",
+    )
+    parser.add_argument(
+        "--max-guardrail-retries",
+        type=int,
+        default=2,
+        help="Maximum self-repair guardrail interventions per episode.",
+    )
+    parser.add_argument(
+        "--max-tool-output-chars",
+        type=int,
+        default=4000,
+        help="Maximum serialized JSON length for each tool observation message.",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Resume from existing trajectories.jsonl inside --out-dir.",
@@ -170,8 +187,8 @@ def main() -> None:
     total_expected = len(tasks) * max(1, args.num_trials)
     print(
         f"=== 开始评测: run={run_name} | model={model_name} | prompt={args.prompt_version} "
-        f"| tasks={len(tasks)} | trials={args.num_trials} | pending={len(pending)} "
-        f"| temp={temperature} | workers={args.workers} ==="
+        f"| guardrails={args.guardrails} | tasks={len(tasks)} | trials={args.num_trials} "
+        f"| pending={len(pending)} | temp={temperature} | workers={args.workers} ==="
     )
 
     runner = AgentRunner(
@@ -183,6 +200,9 @@ def main() -> None:
         max_turns=args.max_turns,
         temperature=temperature,
         max_tokens=args.max_tokens,
+        enable_guardrails=args.guardrails,
+        max_guardrail_retries=args.max_guardrail_retries,
+        max_tool_output_chars=args.max_tool_output_chars,
     )
 
     write_lock = threading.Lock()

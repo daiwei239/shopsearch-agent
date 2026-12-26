@@ -12,6 +12,7 @@ from shopsearch_agent.eval.verifier import verify_recommendation
 from shopsearch_agent.sandbox.tools import SandboxToolkit, ToolCallRecord
 
 from .client import ChatClient
+from .guardrails import check_pre_submit_guardrails
 from .parser import extract_xml_tool_calls, parse_recommendation
 from .prompts import build_user_message, get_system_prompt
 
@@ -72,6 +73,63 @@ class EpisodeTrajectory:
         )
 
 
+def _truncate_tool_payload(result: dict[str, Any], max_chars: int) -> str:
+    """Serialize a tool output dict to valid JSON within `max_chars`."""
+    raw = json.dumps(result, ensure_ascii=False)
+    if max_chars <= 0 or len(raw) <= max_chars:
+        return raw
+
+    trimmed: dict[str, Any] = dict(result)
+    trimmed["truncated"] = True
+
+    # Progressively shrink list fields (keeping highest-ranked items first)
+    list_keys = ("products", "notes", "coupons", "items")
+    present_lists = [k for k in list_keys if isinstance(trimmed.get(k), list)]
+    # Also include any other list values
+    for k, v in trimmed.items():
+        if isinstance(v, list) and k not in present_lists:
+            present_lists.append(k)
+
+    # First trim overly long string fields inside items/notes or top-level
+    def _dump(obj: dict[str, Any]) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    while len(_dump(trimmed)) > max_chars:
+        longest_list_key = max(
+            (k for k in present_lists if isinstance(trimmed.get(k), list) and len(trimmed[k]) > 0),
+            key=lambda k: len(json.dumps(trimmed[k], ensure_ascii=False)),
+            default=None,
+        )
+        if longest_list_key is not None:
+            lst = list(trimmed[longest_list_key])
+            lst.pop()
+            trimmed[longest_list_key] = lst
+            continue
+
+        # Shrink top-level string fields if no non-empty list remains
+        longest_str_key = max(
+            (k for k, v in trimmed.items() if isinstance(v, str) and len(v) > 24),
+            key=lambda k: len(trimmed[k]),
+            default=None,
+        )
+        if longest_str_key is not None:
+            s = trimmed[longest_str_key]
+            trimmed[longest_str_key] = s[: max(16, len(s) // 2)] + "..."
+            continue
+
+        break
+
+    out = _dump(trimmed)
+    if len(out) <= max_chars:
+        return out
+
+    # Safe compact fallback if max_chars is tiny
+    fallback = json.dumps({"truncated": True}, ensure_ascii=False)
+    if len(fallback) <= max_chars:
+        return fallback
+    return "{}"
+
+
 def _append_failed_tool_record(
     toolkit: SandboxToolkit,
     tool_name: str,
@@ -106,6 +164,9 @@ class AgentRunner:
         temperature: float | None = None,
         max_tokens: int | None = None,
         max_efficient_calls: int = 8,
+        enable_guardrails: bool = False,
+        max_guardrail_retries: int = 2,
+        max_tool_output_chars: int = 4000,
     ) -> None:
         self.client = client
         self.model_name = model_name
@@ -116,6 +177,9 @@ class AgentRunner:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_efficient_calls = max_efficient_calls
+        self.enable_guardrails = bool(enable_guardrails)
+        self.max_guardrail_retries = max(0, int(max_guardrail_retries))
+        self.max_tool_output_chars = int(max_tool_output_chars)
         # Validate prompt version eagerly
         self._system_prompt = get_system_prompt(prompt_version)
 
@@ -138,12 +202,14 @@ class AgentRunner:
         total_tokens = 0
         latency_ms = 0.0
         num_turns = 0
+        guardrail_interventions = 0
+        last_checkout_result: dict[str, Any] | None = None
         terminated_reason = ""
         rec = AgentRecommendation()
         parse_ok = False
         parse_error = ""
 
-        for _ in range(self.max_turns):
+        for turn_idx in range(self.max_turns):
             try:
                 resp = self.client.chat(
                     messages=messages,
@@ -201,6 +267,8 @@ class AgentRunner:
                         log_before = len(toolkit.call_log)
                         try:
                             result = toolkit.dispatch(name, parsed_args)
+                            if name == "calc_checkout" and isinstance(result, dict) and "final_price" in result:
+                                last_checkout_result = result
                         except Exception as exc:
                             err = f"工具执行异常 ({name}): {exc}"
                             result = {"error": err}
@@ -212,7 +280,7 @@ class AgentRunner:
                             "role": "tool",
                             "tool_call_id": tc_id,
                             "name": name,
-                            "content": json.dumps(result, ensure_ascii=False),
+                            "content": _truncate_tool_payload(result, self.max_tool_output_chars),
                         }
                     )
                 continue
@@ -220,6 +288,23 @@ class AgentRunner:
             # Final natural-language / JSON answer (no tool calls)
             messages.append({"role": "assistant", "content": resp.content or ""})
             rec, parse_ok, parse_error = parse_recommendation(resp.content or "")
+            if (
+                self.enable_guardrails
+                and guardrail_interventions < self.max_guardrail_retries
+                and turn_idx < self.max_turns - 1
+            ):
+                nudge = check_pre_submit_guardrails(
+                    query=task.query,
+                    rec=rec,
+                    parse_ok=parse_ok,
+                    parse_error=parse_error,
+                    call_log=toolkit.call_log,
+                    last_checkout_result=last_checkout_result,
+                )
+                if nudge is not None:
+                    messages.append({"role": "user", "content": nudge})
+                    guardrail_interventions += 1
+                    continue
             terminated_reason = "final_answer" if parse_ok else "parse_error"
             break
 
@@ -265,6 +350,8 @@ class AgentRunner:
         metrics = {
             "num_turns": num_turns,
             "num_tool_calls": len(toolkit.call_log),
+            "guardrail_interventions": guardrail_interventions,
+            "enable_guardrails": self.enable_guardrails,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,

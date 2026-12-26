@@ -29,20 +29,31 @@
 │   ├── 00_rl_core_for_agents.md           # Step 0：业务 Agent 视角精简 RL 底座笔记
 │   └── 01_architecture_and_roadmap.md     # 架构图、工具规范、Verifier 设计与 3 账号 Colab 策略
 ├── notebooks/
-│   └── 00_colab_art_smoke_test.ipynb      # Step 0：Colab Pro 冒烟测试 & OpenPipe/ART 适配模板
+│   ├── 00_colab_art_smoke_test.ipynb      # Step 0：Colab Pro 冒烟测试 & OpenPipe/ART 适配模板
+│   └── 01_colab_v0_baseline_eval.ipynb    # Step 2：Colab Pro vLLM 基线评测、护栏消融与轨迹采集
 ├── src/shopsearch_agent/
 │   ├── sandbox/
 │   │   ├── schema.py                      # SQLite 表结构 + 中文 unigram/bigram 分词
 │   │   ├── seed_data.py                   # 72 款商品 / 避坑雷品 / 优惠券 / 200+ 社区笔记 / 用户画像
 │   │   └── tools.py                       # 6 大业务工具 + 中文 BM25 + 结算引擎 + OpenAI Schema
+│   ├── agent/
+│   │   ├── prompts.py                     # v0 朴素基线 / v1 多步核查 Prompt
+│   │   ├── parser.py                      # <think> 剥离、Hermes <tool_call> 与鲁棒 JSON 解析
+│   │   ├── guardrails.py                  # 纯可观测提交前护栏（格式/画像/避坑笔记/结算核验）
+│   │   ├── client.py                      # 零依赖 OpenAI 兼容 HTTP 客户端（vLLM / 外部 API）
+│   │   └── runner.py                      # 多轮 ReAct/FC 循环、安全截断与轨迹录制
 │   └── eval/
 │       ├── tasks.py                       # Easy/Medium/Hard 三层可解性保障任务生成器
-│       └── verifier.py                    # 确定性 RLVR Verifier + Reward Shaping + pass^k + 坏例归因
+│       ├── verifier.py                    # 确定性 RLVR Verifier + Reward Shaping + pass^k + 坏例归因
+│       └── report.py                      # 轨迹 JSONL 读写、汇总报告渲染与 RFT 过滤导出
 ├── scripts/
 │   ├── init_sandbox.py                    # 一键构建 data/sandbox.db 与 train/eval 任务集
-│   └── demo_oracle_eval.py                # Oracle vs 朴素 Baseline 对比验证脚本
+│   ├── demo_oracle_eval.py                # Oracle vs 朴素 Baseline 对比验证脚本
+│   ├── run_eval.py                        # 批量评测 CLI（支持并发、断点续跑、护栏开关、RFT 导出）
+│   └── compare_runs.py                    # 多轮评测 summary.json 横向消融对比表脚本
 ├── tests/
-│   └── test_sandbox_and_verifier.py       # 沙盒、BM25、结算数学、任务可解性与 Verifier 单元测试
+│   ├── test_sandbox_and_verifier.py       # 沙盒、BM25、结算数学、任务可解性与 Verifier 单元测试
+│   └── test_agent_runner_and_report.py    # Harness 解析、护栏自修复、截断、报告与对比脚本单元测试
 └── data/                                  # 运行 init_sandbox.py 后本地生成（已 gitignore）
 ```
 
@@ -54,7 +65,7 @@
 | :--- | :---: | :--- | :--- |
 | **Step 0** RL 底座 + Colab 链路 | 进行中 | 吃透 MDP/POMDP → PG → PPO → GRPO + Observation Masking；打通 Colab Pro + Drive 持久化 | `docs/00_rl_core_for_agents.md`、`notebooks/00_colab_art_smoke_test.ipynb` |
 | **Step 1** 离线沙盒 + Eval-First | **已完成** | 搭建毫秒级 SQLite 电商/笔记双库沙盒、6 工具、320 道保证可解任务与确定性 Verifier | `src/shopsearch_agent/`、`scripts/`、`tests/` |
-| **Step 2** 推理期业务算法优化 | 待开始 | 接入 API/小模型跑 `v0 Baseline` 并归因 Badcase；依次叠加 Query 改写、混合召回、Memory、自修复 | `v0 → v1` 消融表，划清“工程解 vs RL 解”边界 |
+| **Step 2** 轻量 Agent Harness + 评测闭环 | **已完成** | 自研零依赖多轮 Harness、可观测护栏、Badcase 报告、多版本消融对比表与 RFT 轨迹导出（待 Colab 实跑拿数） | `src/shopsearch_agent/agent/`、`eval/report.py`、`scripts/run_eval.py`、`scripts/compare_runs.py`、`notebooks/01_colab_v0_baseline_eval.ipynb` |
 | **Step 3** 数据飞轮 + 多轮 GRPO | 待开始 | 基于 `OpenPipe/ART` + Unsloth 在 3 个 Colab Pro 并行跑 SFT/RFT 冷启动 → 多轮在线 GRPO + Reward 消融 | Reward 与 `pass^3` 上升曲线（3B/4B 小模型逼近大模型） |
 | **Step 4** Bandit 动态路由 | 待开始 | Contextual Bandit 按复杂度动态分发「规则/小模型」vs「GRPO Agent/强模型」 | 效果-成本-延迟帕累托前沿图与总结报告 |
 
@@ -73,6 +84,10 @@ python scripts/init_sandbox.py
 
 # 3. 对比 Oracle 最优解 vs 朴素 Baseline（验证多跳与避坑区分度）
 python scripts/demo_oracle_eval.py
+
+# 4. 查看批量评测与多轮消融对比 CLI（Step 2）
+python scripts/run_eval.py --help
+python scripts/compare_runs.py --help
 ```
 
 ---
@@ -81,8 +96,9 @@ python scripts/demo_oracle_eval.py
 
 | 版本 | 方案说明 | 模型 | `pass^1` | `pass^3` | Avg Reward | Avg Tool Calls | Avg Cost / 题 | 主要 Badcase |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `v0` | Base ReAct / FC Baseline | — | — | — | — | — | — | — |
-| `v1` | + Query 改写 / 混合召回 / 画像护栏 | — | — | — | — | — | — | — |
+| `v0` | Base ReAct / FC Baseline (`--prompt-version v0`) | — | — | — | — | — | — | — |
+| `v1_prompt` | 多步核查 Prompt (`--prompt-version v1`) | — | — | — | — | — | — | — |
+| `v1_harness` | + 可观测提交前护栏 (`--prompt-version v1 --guardrails`) | — | — | — | — | — | — | — |
 | `v2` | 轨迹筛选 + SFT / RFT 冷启动 | Qwen-3B/4B | — | — | — | — | — | — |
 | `v3` | 多轮在线 GRPO（RLVR + 步数惩罚） | Qwen-3B/4B | — | — | — | — | — | — |
 | `v4` | + Contextual Bandit 动态路由 | 混合路由 | — | — | — | — | — | — |
