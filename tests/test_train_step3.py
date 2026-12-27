@@ -1,0 +1,187 @@
+"""Offline unit tests for Step 3 training core (SFT generator, masking, GRPO math, sync)."""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import publish_results
+from shopsearch_agent.eval.tasks import generate_tasks
+from shopsearch_agent.sandbox.schema import init_db
+from shopsearch_agent.sandbox.seed_data import populate_seed_data
+from shopsearch_agent.train.grpo_core import (
+    compute_group_advantages,
+    compute_grpo_objective_scalar,
+    select_curriculum_tasks,
+)
+from shopsearch_agent.train.masking import tokenize_chat_with_assistant_mask
+from shopsearch_agent.train.sft_data import build_sft_dataset
+
+
+class FakeTokenizer:
+    """Deterministic fake tokenizer to verify assistant-only observation masking."""
+
+    _ROLE_TOKEN = {"system": 1, "user": 2, "assistant": 3, "tool": 4}
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tokenize: bool = True,
+        add_generation_prompt: bool = False,
+    ) -> list[int]:
+        ids: list[int] = [99] if tools else []
+        for m in messages:
+            role_tok = self._ROLE_TOKEN[m["role"]]
+            ids.append(role_tok)
+            content_len = max(1, len(str(m.get("content", ""))) // 4)
+            if m.get("tool_calls"):
+                content_len += 2 * len(m["tool_calls"])
+            ids.extend([role_tok * 10 + k for k in range(content_len)])
+            ids.append(0)  # turn end token
+        if add_generation_prompt:
+            ids.append(3)  # assistant header token
+        return ids
+
+
+class TestTrainStep3(unittest.TestCase):
+    def setUp(self) -> None:
+        self.conn = init_db(":memory:")
+        populate_seed_data(self.conn, seed=42)
+        self.all_tasks = generate_tasks(self.conn, num_train=30, num_eval=10, seed=42)
+        self.train_tasks = [t for t in self.all_tasks if t.split == "train"]
+        self.eval_tasks = [t for t in self.all_tasks if t.split == "eval"]
+
+    def tearDown(self) -> None:
+        self.conn.close()
+
+    def test_expert_sft_generator_passes_verifier_and_blocks_eval_leakage(self) -> None:
+        # Anti-leakage: eval tasks MUST be rejected unless allow_non_train=True
+        with self.assertRaises(ValueError):
+            build_sft_dataset(self.conn, self.eval_tasks)
+
+        train_recs, val_recs, stats = build_sft_dataset(
+            self.conn,
+            self.train_tasks,
+            seed=42,
+            val_ratio=0.15,
+            prompt_version="v1",
+        )
+        self.assertEqual(stats["pass_rate"], 1.0, f"Skipped: {stats['skipped_task_ids']}")
+        self.assertEqual(len(train_recs) + len(val_recs), len(self.train_tasks))
+        self.assertGreater(len(val_recs), 0)
+        self.assertGreaterEqual(stats["avg_reward"], 0.95)
+        self.assertGreater(stats["pitfall_rejection_count"], 0)
+
+        for rec in train_recs[:5]:
+            roles = [m["role"] for m in rec["messages"]]
+            self.assertEqual(roles[0], "system")
+            self.assertEqual(roles[1], "user")
+            self.assertIn("tool", roles)
+            self.assertEqual(roles[-1], "assistant")
+            final_obj = json.loads(rec["messages"][-1]["content"])
+            self.assertIn("recommended_product_ids", final_obj)
+            self.assertIn("reported_final_price", final_obj)
+
+    def test_assistant_token_masking_masks_observations_only(self) -> None:
+        tok = FakeTokenizer()
+        messages = [
+            {"role": "system", "content": "system prompt text"},
+            {"role": "user", "content": "user query text"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "search_products", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "search_products", "content": "long tool output json payload"},
+            {"role": "assistant", "content": '{"recommended_product_ids": ["SK001"]}'},
+        ]
+        out = tokenize_chat_with_assistant_mask(
+            tok, messages, tools=[{"type": "function"}], max_length=256
+        )
+        self.assertEqual(len(out["input_ids"]), len(out["labels"]))
+        self.assertEqual(len(out["input_ids"]), len(out["assistant_mask"]))
+        self.assertGreater(sum(out["assistant_mask"]), 0)
+
+        # Tool observation & system/user tokens must all have label == -100
+        for tid, lbl, m in zip(out["input_ids"], out["labels"], out["assistant_mask"]):
+            if m == 0:
+                self.assertEqual(lbl, -100)
+            else:
+                self.assertEqual(lbl, tid)
+                # Ensure no system(10..), user(20..), or tool(40..) tokens were unmasked
+                self.assertFalse(40 <= tid < 50, f"Tool observation token leaked into loss: {tid}")
+                self.assertFalse(10 <= tid < 20, f"System token leaked into loss: {tid}")
+                self.assertFalse(20 <= tid < 30, f"User token leaked into loss: {tid}")
+
+    def test_grpo_group_advantages_and_masked_objective(self) -> None:
+        # Zero-variance group must be skipped cleanly
+        adv0, is_zero = compute_group_advantages([0.5, 0.5, 0.5, 0.5])
+        self.assertTrue(is_zero)
+        self.assertEqual(adv0, [0.0, 0.0, 0.0, 0.0])
+
+        # Non-zero-variance group normalizes to mean=0, std=1
+        advs, is_zero2 = compute_group_advantages([0.0, 0.5, 1.0, 0.5])
+        self.assertFalse(is_zero2)
+        self.assertAlmostEqual(sum(advs), 0.0, places=5)
+        self.assertGreater(advs[2], advs[0])
+
+        # Masked positions (mask=0) must have zero influence on loss or KL
+        loss_a, kl_a = compute_grpo_objective_scalar(
+            new_logps=[-1.0, -2.0, -999.0],
+            old_logps=[-1.0, -2.0, 0.0],
+            ref_logps=[-1.0, -2.0, 50.0],
+            mask=[1, 1, 0],
+            advantage=1.5,
+            clip_eps=0.2,
+            kl_beta=0.04,
+        )
+        self.assertAlmostEqual(kl_a, 0.0, places=6)
+        self.assertAlmostEqual(loss_a, -1.5, places=6)
+
+        # KL must be strictly positive when new_logps != ref_logps
+        _, kl_b = compute_grpo_objective_scalar(
+            new_logps=[-1.2, -1.8],
+            old_logps=[-1.0, -2.0],
+            ref_logps=[-1.0, -2.0],
+            mask=[1, 1],
+            advantage=1.0,
+        )
+        self.assertGreater(kl_b, 0.0)
+
+        # Curriculum sampling returns requested batch size
+        sampled = select_curriculum_tasks(self.train_tasks, batch_size=6, rng=random.Random(7))
+        self.assertEqual(len(sampled), 6)
+
+    def test_publish_results_copies_only_lightweight_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "drive_eval"
+            dst = Path(tmp) / "repo_results"
+            (src / "v2_sft").mkdir(parents=True)
+            (src / "v2_sft" / "summary.json").write_text("{}", encoding="utf-8")
+            (src / "v2_sft" / "report.md").write_text("# report", encoding="utf-8")
+            (src / "v2_sft" / "trajectories.jsonl").write_text("heavy", encoding="utf-8")
+            (src / "v2_sft" / "adapter_model.safetensors").write_bytes(b"weights")
+            (src / "grpo_metrics.jsonl").write_text("{}\n", encoding="utf-8")
+
+            copied = publish_results.copy_lightweight_results(src, dst)
+            rel_names = sorted(str(p.relative_to(dst)).replace("\\", "/") for p in copied)
+            self.assertEqual(
+                rel_names,
+                ["grpo_metrics.jsonl", "v2_sft/report.md", "v2_sft/summary.json"],
+            )
+            self.assertFalse((dst / "v2_sft" / "trajectories.jsonl").exists())
+            self.assertFalse((dst / "v2_sft" / "adapter_model.safetensors").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

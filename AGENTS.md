@@ -43,9 +43,14 @@
   - `scripts/run_eval.py`（批量评测 CLI，支持 `--workers`、`--resume`、`--disable-thinking`、`--guardrails`、`--max-guardrail-retries`、`--max-tool-output-chars`、`--export-rft`）与 `scripts/compare_runs.py`（多轮 `summary.json` 横向 Markdown 消融对比表）
   - `notebooks/01_colab_v0_baseline_eval.ipynb`（Colab Pro 一键拉仓库 + 启动 `Qwen2.5-3B-Instruct` / `Qwen3-4B` vLLM + 冒烟 / `v0` / `v1_prompt` `pass^3` / `v1_harness` 护栏消融 + 对比表渲染）
   - `tests/test_agent_runner_and_report.py`（离线 Mock 单元测试：解析、多跳、XML 兜底、`max_turns`、护栏自修复与重试上限、JSON 安全截断、报告与 `compare_runs.py`）
+- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**代码已完成并待 Colab L4/A100 实跑**
+  - `src/shopsearch_agent/train/`：`sft_data.py`（严格仅用 `train.jsonl` 生成 100% Verifier 校验、含避坑淘汰示范的多跳专家轨迹 + 防泄露校验）、`masking.py`（Assistant-only Observation Token Masking，mask 掉 `system/user/tool`）、`grpo_core.py`（纯 Python GRPO 组内相对优势、Schulman k3 KL 目标、课程采样与指标日志）
+  - `scripts/`：`build_sft_dataset.py`、`train_sft.py`（BF16 LoRA SFT，懒加载 GPU 依赖）、`train_grpo.py`（进程内 `LocalHFChatClient` + 冻结 `ref` LoRA 副本零额外底座显存 + 在线多轮 GRPO）、`publish_results.py`（仅回传轻量 `summary.json`/`report.md`/`grpo_metrics.jsonl` 回仓库 `results/` 并可选 `git push`）
+  - `notebooks/02_colab_v2_sft_coldstart.ipynb` & `notebooks/03_colab_v3_grpo_rl.ipynb`（所有代码 cell 首行均含中文 `# [Step X]` 标题注释）
+  - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、GRPO 数学与轻量同步白名单）
 - **下一步**：
-  - 在 Colab Pro 运行 `notebooks/01_colab_v0_baseline_eval.ipynb`，获取 `v0 Baseline` 与 `v1 Workflow` 真实 `eval.jsonl` 报告与 Badcase 分布；
-  - 采集 `train.jsonl` 合格轨迹进入 Step 3（`OpenPipe/ART` + Unsloth SFT/RFT 冷启动 → 多轮在线 GRPO）；
+  - 等云端 16K 消融跑完后拿到 `eval_reports_16k/comparison.md`；
+  - 依次在 Colab Pro 运行 `02_colab_v2_sft_coldstart.ipynb`（产出 `v2_sft`）与 `03_colab_v3_grpo_rl.ipynb`（产出 `v3_grpo`），并用 `publish_results.py` 同步轻量结果回本地仓库；
   - Step 4 实现 Contextual Bandit 动态路由，输出「效果-成本-延迟」帕累托曲线。
 
 ---
@@ -77,4 +82,10 @@ python scripts/demo_oracle_eval.py
 # 查看批量评测与消融对比 CLI 参数（Step 2）
 python scripts/run_eval.py --help
 python scripts/compare_runs.py --help
+
+# 查看 Step 3 SFT / GRPO / 云端回传 CLI 参数
+python scripts/build_sft_dataset.py --help
+python scripts/train_sft.py --help
+python scripts/train_grpo.py --help
+python scripts/publish_results.py --help
 ```
