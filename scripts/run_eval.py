@@ -87,8 +87,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-tool-output-chars",
         type=int,
-        default=4000,
+        default=2000,
         help="Maximum serialized JSON length for each tool observation message.",
+    )
+    parser.add_argument(
+        "--max-tool-calls-per-turn",
+        type=int,
+        default=4,
+        help="Max parallel tool calls executed per assistant turn to prevent runaway fan-out.",
     )
     parser.add_argument(
         "--resume",
@@ -203,6 +209,7 @@ def main() -> None:
         enable_guardrails=args.guardrails,
         max_guardrail_retries=args.max_guardrail_retries,
         max_tool_output_chars=args.max_tool_output_chars,
+        max_tool_calls_per_turn=args.max_tool_calls_per_turn,
     )
 
     write_lock = threading.Lock()

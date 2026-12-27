@@ -16,6 +16,17 @@ from shopsearch_agent.sandbox.tools import ToolCallRecord
 
 _USER_ID_RE = re.compile(r"\bU\d{3}\b")
 _NOTE_KEYWORDS = ("笔记", "避坑", "雷品", "口碑", "差评", "翻车")
+_BUDGET_RE = re.compile(r"(?:预算|实付|控制在|不超过|≤|<=)[^\d]{0,8}[¥￥]?\s*(\d+(?:\.\d+)?)")
+
+
+def _extract_budget_from_query(query: str) -> float | None:
+    match = _BUDGET_RE.search(query or "")
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
 
 
 def _extract_product_ids_checked_in_notes(call_log: list[ToolCallRecord]) -> tuple[bool, set[str]]:
@@ -55,6 +66,8 @@ def check_pre_submit_guardrails(
     parse_error: str,
     call_log: list[ToolCallRecord],
     last_checkout_result: dict[str, Any] | None = None,
+    retrieved_note_ids: set[str] | None = None,
+    pitfall_warned_product_ids: set[str] | None = None,
 ) -> str | None:
     """Return a concise Chinese self-repair nudge if an observable check fails.
 
@@ -106,6 +119,23 @@ def check_pre_submit_guardrails(
                 "用户要求附上核查过的真实笔记引用，但 `cited_note_ids` 为空。"
                 "请在 `cited_note_ids` 中填入你实际通过 `search_notes` 检索到的、支持所选商品的 `note_id` 后重新提交。"
             )
+        # 4b. Observable pitfall warning based strictly on returned search_notes sentiments
+        if pitfall_warned_product_ids:
+            hit_pids = [pid for pid in rec_pids if pid in pitfall_warned_product_ids]
+            if hit_pids:
+                return (
+                    f"社区笔记检索结果已显示商品 {hit_pids} 存在避坑/翻车预警。"
+                    "请立即淘汰这些商品，从其他在库候选中重新筛选并调用 search_notes 与 calc_checkout 确认后再提交。"
+                )
+        # 4c. Observable citation grounding check
+        if retrieved_note_ids is not None:
+            cleaned_cites = [n.strip() for n in (rec.cited_note_ids or []) if n and n.strip()]
+            unretrieved = [nid for nid in cleaned_cites if nid not in retrieved_note_ids]
+            if unretrieved:
+                return (
+                    f"以下引用笔记 ID 并未在本轮 `search_notes` 返回结果中出现：{unretrieved}。"
+                    "请仅引用本轮工具实际返回过的真实 `note_id` 后重新提交。"
+                )
 
     # 5. Deterministic checkout verification check
     rec_pid_set = set(rec_pids)
@@ -132,6 +162,15 @@ def check_pre_submit_guardrails(
                     f"你报告的实付价 ¥{float(rec.reported_final_price):.2f} 与 "
                     f"`calc_checkout` 返回的 `final_price` ¥{actual_price:.2f} 不一致。"
                     "请重新核对优惠券与预算，并将 `reported_final_price` 修正为 `calc_checkout` 的精确返回值。"
+                )
+        # 5b. Observable budget check parsed from user query
+        budget = _extract_budget_from_query(query)
+        if budget is not None and "final_price" in last_checkout_result:
+            actual_price = float(last_checkout_result["final_price"])
+            if actual_price > budget + 1e-6:
+                return (
+                    f"`calc_checkout` 返回实付价 ¥{actual_price:.2f}，超出用户提到的预算 ¥{budget:.2f}。"
+                    "请检查是否遗漏更优优惠券（`list_coupons`），或更换价格更低的在库商品并重新调用 `calc_checkout` 确认不超预算后再提交。"
                 )
 
     return None

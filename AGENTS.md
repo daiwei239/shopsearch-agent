@@ -58,6 +58,7 @@
 4. **防 Reward Hacking**：修改 `verifier.py` 后必须同步检查反例测试，保留 `retrieved_note_ids` 核验与服务端独立重算 `evaluate_checkout`。
 5. **生成数据不入库**：`data/sandbox.db` 与 `data/tasks/*.jsonl` 已加入 `.gitignore`，通过脚本确定性重建。
 6. **教学沟通习惯**：用户同时在通过这个仓库学习 Agent 算法设计；讲解改动时尽量按 **“设计动机 → 核心代码 → 面试怎么讲”** 组织，避免冗长逐行念代码。
+7. **Notebook 代码 Cell 首行标题**：所有 `.ipynb` 的代码 cell 第一行必须写清晰的中文 `# [Step X] ...` 标题注释，方便在编辑器中直接一眼看清每个 cell 的作用。
 
 ---
 

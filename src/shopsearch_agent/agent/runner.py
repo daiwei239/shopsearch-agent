@@ -166,7 +166,8 @@ class AgentRunner:
         max_efficient_calls: int = 8,
         enable_guardrails: bool = False,
         max_guardrail_retries: int = 2,
-        max_tool_output_chars: int = 4000,
+        max_tool_output_chars: int = 2000,
+        max_tool_calls_per_turn: int = 4,
     ) -> None:
         self.client = client
         self.model_name = model_name
@@ -180,6 +181,7 @@ class AgentRunner:
         self.enable_guardrails = bool(enable_guardrails)
         self.max_guardrail_retries = max(0, int(max_guardrail_retries))
         self.max_tool_output_chars = int(max_tool_output_chars)
+        self.max_tool_calls_per_turn = int(max_tool_calls_per_turn)
         # Validate prompt version eagerly
         self._system_prompt = get_system_prompt(prompt_version)
 
@@ -204,6 +206,7 @@ class AgentRunner:
         num_turns = 0
         guardrail_interventions = 0
         last_checkout_result: dict[str, Any] | None = None
+        pitfall_warned_product_ids: set[str] = set()
         terminated_reason = ""
         rec = AgentRecommendation()
         parse_ok = False
@@ -238,11 +241,28 @@ class AgentRunner:
                         "tool_calls": tool_calls,
                     }
                 )
+                seen_in_turn: set[tuple[str, str]] = set()
+                executed_in_turn = 0
                 for idx, tc in enumerate(tool_calls):
                     tc_id = str(tc.get("id") or f"call_{num_turns}_{idx}")
                     fn = tc.get("function") or {}
                     name = str(fn.get("name", "")).strip()
                     raw_args = fn.get("arguments", "{}")
+
+                    if self.max_tool_calls_per_turn > 0 and executed_in_turn >= self.max_tool_calls_per_turn:
+                        skip_payload = {
+                            "skipped": True,
+                            "reason": f"单轮最多并行执行 {self.max_tool_calls_per_turn} 个工具调用，请结合已返回结果精简下一步调用。",
+                        }
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": name,
+                                "content": json.dumps(skip_payload, ensure_ascii=False),
+                            }
+                        )
+                        continue
 
                     parsed_args: dict[str, Any] | None = None
                     arg_err = ""
@@ -264,11 +284,36 @@ class AgentRunner:
                         result: dict[str, Any] = {"error": arg_err or "无效参数"}
                         _append_failed_tool_record(toolkit, name or "unknown", {}, result["error"])
                     else:
+                        canon_key = (name, json.dumps(parsed_args, sort_keys=True, ensure_ascii=False))
+                        if canon_key in seen_in_turn:
+                            dup_payload = {
+                                "skipped": True,
+                                "reason": "本轮重复调用相同工具和参数，已跳过。",
+                            }
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "name": name,
+                                    "content": json.dumps(dup_payload, ensure_ascii=False),
+                                }
+                            )
+                            continue
+                        seen_in_turn.add(canon_key)
+                        executed_in_turn += 1
                         log_before = len(toolkit.call_log)
                         try:
                             result = toolkit.dispatch(name, parsed_args)
                             if name == "calc_checkout" and isinstance(result, dict) and "final_price" in result:
                                 last_checkout_result = result
+                            elif name == "search_notes" and isinstance(result, dict):
+                                for note in result.get("notes") or []:
+                                    if (
+                                        isinstance(note, dict)
+                                        and note.get("sentiment") == "避坑"
+                                        and note.get("product_id")
+                                    ):
+                                        pitfall_warned_product_ids.add(str(note["product_id"]))
                         except Exception as exc:
                             err = f"工具执行异常 ({name}): {exc}"
                             result = {"error": err}
@@ -300,6 +345,8 @@ class AgentRunner:
                     parse_error=parse_error,
                     call_log=toolkit.call_log,
                     last_checkout_result=last_checkout_result,
+                    retrieved_note_ids=toolkit.retrieved_note_ids,
+                    pitfall_warned_product_ids=pitfall_warned_product_ids,
                 )
                 if nudge is not None:
                     messages.append({"role": "user", "content": nudge})

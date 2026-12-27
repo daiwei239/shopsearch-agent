@@ -602,6 +602,184 @@ class TestAgentRunnerAndReport(unittest.TestCase):
             self.assertIn("PICKED_PITFALL_ITEM", table)
             self.assertIn("OVER_BUDGET", table)
 
+    def test_runner_parallel_tool_cap_and_dedup(self) -> None:
+        easy_task = next(t for t in self.tasks if t.difficulty == "easy")
+        ref = easy_task.reference_solution
+        pid = ref["recommended_product_ids"][0]
+        cids = list(ref["applied_coupon_ids"])
+
+        # 6 tool calls in 1 turn: 1 duplicate + 2 beyond cap (max_tool_calls_per_turn=3)
+        calls = [
+            _tc("t1", "list_coupons", {}),
+            _tc("t2", "list_coupons", {}),  # duplicate of t1
+            _tc("t3", "get_product_detail", {"product_id": pid}),
+            _tc("t4", "calc_checkout", {"product_ids": [pid], "coupon_ids": cids}),
+            _tc("t5", "search_products", {"category": "护肤美妆"}),  # exceeds cap
+            _tc("t6", "search_products", {"category": "数码音频"}),  # exceeds cap
+        ]
+        client = MockChatClient(
+            [
+                LLMResponse(content="", tool_calls=calls, total_tokens=100),
+                LLMResponse(
+                    content=json.dumps(
+                        {
+                            "recommended_product_ids": [pid],
+                            "applied_coupon_ids": cids,
+                            "cited_note_ids": [],
+                            "reported_final_price": ref["reported_final_price"],
+                            "rationale": "capped and deduped",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    total_tokens=60,
+                ),
+            ]
+        )
+        runner = AgentRunner(
+            client=client,
+            model_name="mock-qwen",
+            prompt_version="v1",
+            max_tool_calls_per_turn=3,
+        )
+        traj = runner.run_episode(self.conn, easy_task)
+        self.assertTrue(traj.parse_ok)
+        self.assertTrue(traj.verification["passed"], f"Violations: {traj.verification['violations']}")
+        # Only 3 unique calls dispatched (t1, t3, t4)
+        self.assertEqual(len(traj.tool_calls), 3)
+        tool_msgs = [m for m in traj.messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 6)
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["t1", "t2", "t3", "t4", "t5", "t6"])
+        # t2 (dup), t5 & t6 (cap) must carry skipped=True
+        for idx in (1, 4, 5):
+            payload = json.loads(tool_msgs[idx]["content"])
+            self.assertTrue(payload.get("skipped"), f"Expected skipped=True for tool msg {idx}: {payload}")
+
+    def test_guardrails_observable_pitfall_note_and_budget_recovery(self) -> None:
+        all_tasks = generate_tasks(self.conn, num_train=40, num_eval=20, seed=19)
+        med_task = next(
+            t
+            for t in all_tasks
+            if t.difficulty == "medium"
+            and t.reference_solution["original_total"] > t.constraints.max_budget
+        )
+        cat = med_task.constraints.categories[0]
+        pitfall_pid = str(
+            self.conn.execute(
+                "SELECT product_id FROM products WHERE category = ? AND is_pitfall = 1 LIMIT 1;",
+                (cat,),
+            ).fetchone()["product_id"]
+        )
+        pitfall_nid = str(
+            self.conn.execute(
+                "SELECT note_id FROM notes WHERE product_id = ? AND sentiment = '避坑' LIMIT 1;",
+                (pitfall_pid,),
+            ).fetchone()["note_id"]
+        )
+        ref = med_task.reference_solution
+        good_pids = list(ref["recommended_product_ids"])
+        good_cids = list(ref["applied_coupon_ids"])
+        good_nids = [
+            str(
+                self.conn.execute(
+                    "SELECT note_id FROM notes WHERE product_id = ? LIMIT 1;", (pid,)
+                ).fetchone()["note_id"]
+            )
+            for pid in good_pids
+        ]
+        pitfall_price = float(
+            self.conn.execute(
+                "SELECT price FROM products WHERE product_id = ?;", (pitfall_pid,)
+            ).fetchone()["price"]
+        )
+        orig_total = float(ref["original_total"])
+
+        client = MockChatClient(
+            [
+                # Turn 1: inspect pitfall product notes (observes sentiment="避坑")
+                LLMResponse(
+                    content="",
+                    tool_calls=[_tc("n_bad", "search_notes", {"query": "避坑", "product_id": pitfall_pid, "limit": 5})],
+                ),
+                # Turn 2: tries to submit pitfall product -> guardrail flags observed pitfall warning
+                LLMResponse(
+                    content=json.dumps(
+                        {
+                            "recommended_product_ids": [pitfall_pid],
+                            "applied_coupon_ids": [],
+                            "cited_note_ids": [pitfall_nid],
+                            "reported_final_price": pitfall_price,
+                            "rationale": "误选雷品",
+                        },
+                        ensure_ascii=False,
+                    )
+                ),
+                # Turn 3: switches to good products, checks notes & checkout WITHOUT coupon (over budget)
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        *[
+                            _tc(f"n_ok_{i}", "search_notes", {"query": "测评 实测", "product_id": pid, "limit": 5})
+                            for i, pid in enumerate(good_pids)
+                        ],
+                        _tc("ck_nocp", "calc_checkout", {"product_ids": good_pids, "coupon_ids": []}),
+                    ],
+                ),
+                # Turn 4: submits without coupon -> guardrail flags budget parsed from query
+                LLMResponse(
+                    content=json.dumps(
+                        {
+                            "recommended_product_ids": good_pids,
+                            "applied_coupon_ids": [],
+                            "cited_note_ids": good_nids,
+                            "reported_final_price": orig_total,
+                            "rationale": "未用券超预算",
+                        },
+                        ensure_ascii=False,
+                    )
+                ),
+                # Turn 5: fetch product details & apply coupons via calc_checkout
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        *[
+                            _tc(f"pd_{i}", "get_product_detail", {"product_id": pid})
+                            for i, pid in enumerate(good_pids)
+                        ],
+                        _tc("ck_ok", "calc_checkout", {"product_ids": good_pids, "coupon_ids": good_cids}),
+                    ],
+                ),
+                # Turn 6: submits final valid solution
+                LLMResponse(
+                    content=json.dumps(
+                        {
+                            "recommended_product_ids": good_pids,
+                            "applied_coupon_ids": good_cids,
+                            "cited_note_ids": good_nids,
+                            "reported_final_price": ref["reported_final_price"],
+                            "rationale": "已避坑并用券符合预算",
+                        },
+                        ensure_ascii=False,
+                    )
+                ),
+            ]
+        )
+        runner = AgentRunner(
+            client=client,
+            model_name="mock-qwen",
+            prompt_version="v1",
+            policy_name="v1_harness",
+            enable_guardrails=True,
+            max_guardrail_retries=3,
+            max_turns=10,
+        )
+        traj = runner.run_episode(self.conn, med_task)
+        self.assertTrue(traj.parse_ok)
+        self.assertTrue(traj.verification["passed"], f"Violations: {traj.verification['violations']}")
+        self.assertEqual(traj.metrics["guardrail_interventions"], 2)
+        user_nudges = [m["content"] for m in traj.messages if m["role"] == "user"][1:]
+        self.assertIn("避坑", user_nudges[0])
+        self.assertIn("预算", user_nudges[1])
+
 
 if __name__ == "__main__":
     unittest.main()
