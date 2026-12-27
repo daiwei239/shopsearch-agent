@@ -56,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prompt-version", choices=["v0", "v1"], default="v1", help="Prompt version.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
+        "--load-in-4bit",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Enable NF4 4-bit QLoRA ('auto' turns it on for <20GB GPUs like Tesla T4).",
+    )
+    parser.add_argument(
         "--allow-non-train",
         action="store_true",
         help="Override anti-leakage check (testing only).",
@@ -69,8 +75,8 @@ def main() -> None:
     # Lazy-import GPU dependencies so `--help` works on CPU-only dev machines
     import torch
     import torch.nn.functional as F
-    from peft import LoraConfig, PeftModel, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -94,9 +100,23 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    compute_dtype = (
+        torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    )
+    vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / 1024**3
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    if args.load_in_4bit == "auto":
+        use_4bit = torch.cuda.is_available() and vram_gb < 20.0
+    else:
+        use_4bit = args.load_in_4bit == "true"
 
-    print(f"=== Loading model={args.base_model} | init_lora={args.init_lora or 'None'} | dtype={dtype} ===")
+    print(
+        f"=== Loading model={args.base_model} | init_lora={args.init_lora or 'None'} | "
+        f"dtype={compute_dtype} | load_in_4bit={use_4bit} | vram={vram_gb:.1f}GB ==="
+    )
     tokenizer = AutoTokenizer.from_pretrained(
         args.init_lora if args.init_lora else args.base_model,
         trust_remote_code=False,
@@ -104,12 +124,24 @@ def main() -> None:
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    base_model = AutoModelForCausalLM.from_pretrained(
-        args.base_model,
-        torch_dtype=dtype,
-        device_map="auto" if torch.cuda.is_available() else None,
-        trust_remote_code=False,
-    )
+    load_kwargs: dict[str, Any] = {
+        "device_map": "auto" if torch.cuda.is_available() else None,
+        "trust_remote_code": False,
+    }
+    if use_4bit:
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    else:
+        load_kwargs["torch_dtype"] = compute_dtype
+
+    base_model = AutoModelForCausalLM.from_pretrained(args.base_model, **load_kwargs)
+    if use_4bit:
+        base_model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=False)
+    base_model.enable_input_require_grads()
 
     has_ref_adapter = False
     if args.init_lora:
@@ -196,7 +228,8 @@ def main() -> None:
                 gen_kwargs["top_p"] = 0.95
 
             with torch.no_grad():
-                out_ids = model.generate(input_ids=input_ids, **gen_kwargs)
+                with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=(device.type == "cuda")):
+                    out_ids = model.generate(input_ids=input_ids, **gen_kwargs)
             gen_ids = out_ids[0, prompt_len:]
             text = tokenizer.decode(gen_ids, skip_special_tokens=True)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -213,19 +246,33 @@ def main() -> None:
                 latency_ms=latency_ms,
             )
 
-    def _seq_token_logps(encoded_item: dict[str, list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute shifted per-token logprobs & float mask (assistant tokens only)."""
+    def _seq_token_logps(encoded_item: dict[str, list[int]]) -> torch.Tensor:
+        """Compute 1D logprobs ONLY on active assistant tokens (cuts 6K logits VRAM by ~90%)."""
         in_ids = torch.tensor([encoded_item["input_ids"]], dtype=torch.long, device=device)
         attn = torch.tensor([encoded_item["attention_mask"]], dtype=torch.long, device=device)
-        asst_mask = torch.tensor([encoded_item["assistant_mask"]], dtype=torch.float32, device=device)
-        logits = model(input_ids=in_ids, attention_mask=attn).logits
-        shift_logits = logits[:, :-1, :].float()
-        shift_targets = in_ids[:, 1:]
-        shift_mask = asst_mask[:, 1:]
-        log_probs = F.log_softmax(shift_logits, dim=-1).gather(
-            -1, shift_targets.unsqueeze(-1)
-        ).squeeze(-1)
-        return log_probs[0], shift_mask[0]
+        asst_mask = torch.tensor([encoded_item["assistant_mask"]], dtype=torch.bool, device=device)
+        shift_mask = asst_mask[0, 1:]
+        if not shift_mask.any():
+            return torch.empty(0, dtype=torch.float32, device=device)
+
+        with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=(device.type == "cuda")):
+            base = model.get_base_model() if hasattr(model, "get_base_model") else model
+            lm_head = model.get_output_embeddings()
+            if hasattr(base, "model") and lm_head is not None:
+                hidden = base.model(input_ids=in_ids, attention_mask=attn).last_hidden_state
+                active_hidden = hidden[0, :-1, :][shift_mask]
+                active_targets = in_ids[0, 1:][shift_mask]
+                active_logits = lm_head(active_hidden).float()
+                return F.log_softmax(active_logits, dim=-1).gather(
+                    -1, active_targets.unsqueeze(-1)
+                ).squeeze(-1)
+
+            logits = model(input_ids=in_ids, attention_mask=attn).logits
+            shift_logits = logits[0, :-1, :][shift_mask].float()
+            active_targets = in_ids[0, 1:][shift_mask]
+            return F.log_softmax(shift_logits, dim=-1).gather(
+                -1, active_targets.unsqueeze(-1)
+            ).squeeze(-1)
 
     tool_schemas = SandboxToolkit.get_openai_tool_schemas()
     runner = AgentRunner(
@@ -246,9 +293,10 @@ def main() -> None:
     conn = init_db(db_path)
     rng = random.Random(args.seed)
 
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not use_bf16))
     print(
         f"=== Starting Online GRPO: steps={args.steps} batch={args.batch_size} "
-        f"G={args.group_size} optim={optim_name} kl_beta={args.kl_beta} lr={args.lr} ==="
+        f"G={args.group_size} optim={optim_name} 4bit={use_4bit} kl_beta={args.kl_beta} lr={args.lr} ==="
     )
     t_start = time.time()
 
@@ -303,20 +351,19 @@ def main() -> None:
                     if has_ref_adapter:
                         model.set_adapter("default")
                     for item in active_items:
-                        old_lp, mask_t = _seq_token_logps(item["enc"])
+                        old_lp = _seq_token_logps(item["enc"])
                         item["old_lp"] = old_lp.detach()
-                        item["mask_t"] = mask_t.detach()
 
                     if has_ref_adapter:
                         model.set_adapter("ref")
                         for item in active_items:
-                            ref_lp, _ = _seq_token_logps(item["enc"])
+                            ref_lp = _seq_token_logps(item["enc"])
                             item["ref_lp"] = ref_lp.detach()
                         model.set_adapter("default")
                     else:
                         with model.disable_adapter():
                             for item in active_items:
-                                ref_lp, _ = _seq_token_logps(item["enc"])
+                                ref_lp = _seq_token_logps(item["enc"])
                                 item["ref_lp"] = ref_lp.detach()
 
                 # 3. Policy update phase (train mode + gradient checkpointing ON)
@@ -324,33 +371,35 @@ def main() -> None:
                 model.gradient_checkpointing_enable()
                 model.train()
 
-                n_active = len(active_items)
+                valid_items = [it for it in active_items if it["old_lp"].numel() > 0]
+                n_active = len(valid_items)
                 loss_vals: list[float] = []
                 kl_vals: list[float] = []
-                for _ in range(max(1, args.mu)):
-                    optimizer.zero_grad(set_to_none=True)
-                    for item in active_items:
-                        new_lp, _ = _seq_token_logps(item["enc"])
-                        mask_t = item["mask_t"]
-                        denom = mask_t.sum().clamp(min=1.0)
-                        log_ratio = torch.clamp(new_lp - item["old_lp"], -20.0, 20.0)
-                        ratio = torch.exp(log_ratio)
-                        clipped = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
-                        adv = item["adv"]
-                        surr1 = ratio * adv
-                        surr2 = clipped * adv
-                        delta = torch.clamp(item["ref_lp"] - new_lp, -20.0, 20.0)
-                        kl = torch.exp(delta) - delta - 1.0
-                        tok_loss = -torch.minimum(surr1, surr2) + args.kl_beta * kl
-                        traj_loss = (tok_loss * mask_t).sum() / denom
-                        traj_kl = (kl * mask_t).sum() / denom
-                        (traj_loss / n_active).backward()
-                        loss_vals.append(float(traj_loss.item()))
-                        kl_vals.append(float(traj_kl.item()))
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in model.parameters() if p.requires_grad], 1.0
-                    )
-                    optimizer.step()
+                if n_active > 0:
+                    for _ in range(max(1, args.mu)):
+                        optimizer.zero_grad(set_to_none=True)
+                        for item in valid_items:
+                            new_lp = _seq_token_logps(item["enc"])
+                            log_ratio = torch.clamp(new_lp - item["old_lp"], -20.0, 20.0)
+                            ratio = torch.exp(log_ratio)
+                            clipped = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                            adv = item["adv"]
+                            surr1 = ratio * adv
+                            surr2 = clipped * adv
+                            delta = torch.clamp(item["ref_lp"] - new_lp, -20.0, 20.0)
+                            kl = torch.exp(delta) - delta - 1.0
+                            tok_loss = -torch.minimum(surr1, surr2) + args.kl_beta * kl
+                            traj_loss = tok_loss.mean()
+                            traj_kl = kl.mean()
+                            scaler.scale(traj_loss / n_active).backward()
+                            loss_vals.append(float(traj_loss.item()))
+                            kl_vals.append(float(traj_kl.item()))
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for p in model.parameters() if p.requires_grad], 1.0
+                        )
+                        scaler.step(optimizer)
+                        scaler.update()
 
                 model.gradient_checkpointing_disable()
                 step_loss = sum(loss_vals) / max(1, len(loss_vals))

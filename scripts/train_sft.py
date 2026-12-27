@@ -36,6 +36,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-ratio", type=float, default=0.05, help="Cosine warmup ratio.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
+        "--load-in-4bit",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Enable NF4 4-bit QLoRA ('auto' turns it on for <20GB GPUs like Tesla T4).",
+    )
+    parser.add_argument(
         "--save-merged-dir",
         default="",
         help="Optional directory to also save merged full weights.",
@@ -58,10 +64,12 @@ def main() -> None:
 
     # Lazy-import GPU dependencies so `--help` works on CPU-only dev machines
     import torch
-    from peft import LoraConfig, get_peft_model
+    import torch.nn.functional as F
+    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import (
         AutoModelForCausalLM,
         AutoTokenizer,
+        BitsAndBytesConfig,
         get_cosine_schedule_with_warmup,
     )
 
@@ -72,9 +80,23 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    compute_dtype = (
+        torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    )
+    vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / 1024**3
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    if args.load_in_4bit == "auto":
+        use_4bit = torch.cuda.is_available() and vram_gb < 20.0
+    else:
+        use_4bit = args.load_in_4bit == "true"
 
-    print(f"=== Loading tokenizer & model: {args.model} | dtype={dtype} | device={device} ===")
+    print(
+        f"=== Loading tokenizer & model: {args.model} | dtype={compute_dtype} | "
+        f"load_in_4bit={use_4bit} | vram={vram_gb:.1f}GB | device={device} ==="
+    )
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=False)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -106,14 +128,41 @@ def main() -> None:
         f"assistant_tokens={asst_tok} ({asst_tok / max(1, total_tok) * 100:.1f}% trained)"
     )
 
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        torch_dtype=dtype,
-        device_map="auto" if torch.cuda.is_available() else None,
-        trust_remote_code=False,
-    )
+    load_kwargs: dict = {
+        "device_map": "auto" if torch.cuda.is_available() else None,
+        "trust_remote_code": False,
+    }
+    if use_4bit:
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    else:
+        load_kwargs["torch_dtype"] = compute_dtype
+
+    model = AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs)
     model.config.use_cache = False
-    model.gradient_checkpointing_enable()
+    if use_4bit:
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    else:
+        model.gradient_checkpointing_enable()
+        model.enable_input_require_grads()
+
+    def _compute_masked_ce_loss(in_ids: torch.Tensor, attn: torch.Tensor, lbls: torch.Tensor) -> torch.Tensor:
+        """Project lm_head ONLY on valid assistant tokens (cuts 6K logits VRAM by ~90%)."""
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        lm_head = model.get_output_embeddings()
+        if hasattr(base, "model") and lm_head is not None:
+            hidden = base.model(input_ids=in_ids, attention_mask=attn).last_hidden_state
+            shift_hidden = hidden[:, :-1, :]
+            shift_labels = lbls[:, 1:]
+            valid = shift_labels != -100
+            if valid.any():
+                active_logits = lm_head(shift_hidden[valid]).float()
+                return F.cross_entropy(active_logits, shift_labels[valid])
+        return model(input_ids=in_ids, attention_mask=attn, labels=lbls).loss
 
     lora_cfg = LoraConfig(
         r=args.lora_r,
@@ -181,14 +230,16 @@ def main() -> None:
         with torch.no_grad():
             for i in range(0, len(val_ds), args.batch_size):
                 in_ids, attn, lbls = _collate(val_ds[i : i + args.batch_size])
-                out = model(input_ids=in_ids, attention_mask=attn, labels=lbls)
-                losses.append(float(out.loss.item()))
+                with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=(device.type == "cuda")):
+                    loss = _compute_masked_ce_loss(in_ids, attn, lbls)
+                losses.append(float(loss.item()))
         model.train()
         return round(sum(losses) / max(1, len(losses)), 4)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not use_bf16))
     history: list[dict] = []
     t_start = time.time()
     global_step = 0
@@ -206,16 +257,18 @@ def main() -> None:
         for i in range(0, len(indices), args.batch_size):
             batch_items = [train_ds[idx] for idx in indices[i : i + args.batch_size]]
             in_ids, attn, lbls = _collate(batch_items)
-            out = model(input_ids=in_ids, attention_mask=attn, labels=lbls)
-            loss = out.loss
-            (loss / args.grad_accum).backward()
+            with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=(device.type == "cuda")):
+                loss = _compute_masked_ce_loss(in_ids, attn, lbls)
+            scaler.scale(loss / args.grad_accum).backward()
             epoch_losses.append(float(loss.item()))
             micro_count += 1
 
             is_boundary = (micro_count % args.grad_accum == 0) or (i + args.batch_size >= len(indices))
             if is_boundary:
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
@@ -247,6 +300,8 @@ def main() -> None:
     metrics = {
         "model": args.model,
         "optimizer": optim_name,
+        "load_in_4bit": use_4bit,
+        "dtype": str(compute_dtype),
         "epochs": args.epochs,
         "lr": args.lr,
         "lora_r": args.lora_r,
