@@ -79,7 +79,11 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability(0)[0] >= 8
+        and torch.cuda.is_bf16_supported()
+    )
     compute_dtype = (
         torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
     )
