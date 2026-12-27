@@ -2,7 +2,86 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
+
+DOUBLE_ENCODED_ARGS_RE = re.compile(r'"arguments"\s*:\s*"\s*\{')
+
+
+def _parse_args_if_json_object(args: Any) -> Any:
+    if not isinstance(args, str):
+        return args
+    stripped = args.strip()
+    if not stripped:
+        return args
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return args
+    return parsed if isinstance(parsed, dict) else args
+
+
+def normalize_messages_for_hf_template(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert OpenAI-style JSON-string `tool_calls[].arguments` into dicts.
+
+    HuggingFace Qwen2.5 Jinja chat templates apply `| tojson` to
+    `tool_call.arguments`. Passing pre-serialized JSON strings causes
+    double-encoding (e.g. `"arguments": "{\\"user_id\\": \\"U005\\"}"`).
+    Returns a cloned list without mutating the caller's messages.
+    """
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list) or not tool_calls:
+            normalized.append(msg)
+            continue
+
+        new_msg = dict(msg)
+        new_tcs: list[dict[str, Any]] = []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                new_tcs.append(tc)
+                continue
+            new_tc = dict(tc)
+            fn = new_tc.get("function")
+            if isinstance(fn, dict) and "arguments" in fn:
+                new_fn = dict(fn)
+                new_fn["arguments"] = _parse_args_if_json_object(new_fn["arguments"])
+                new_tc["function"] = new_fn
+            if "arguments" in new_tc:
+                new_tc["arguments"] = _parse_args_if_json_object(new_tc["arguments"])
+            new_tcs.append(new_tc)
+        new_msg["tool_calls"] = new_tcs
+        normalized.append(new_msg)
+    return normalized
+
+
+def assert_no_double_encoded_tool_args(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> str:
+    """Render chat template as text and fail fast if tool arguments are double-encoded."""
+    kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": False,
+    }
+    if tools:
+        kwargs["tools"] = tools
+    rendered = tokenizer.apply_chat_template(
+        normalize_messages_for_hf_template(messages), **kwargs
+    )
+    match = DOUBLE_ENCODED_ARGS_RE.search(rendered)
+    if match:
+        snippet = rendered[max(0, match.start() - 40) : match.end() + 80]
+        raise ValueError(
+            "Detected double-encoded JSON inside tool_call arguments after "
+            f"apply_chat_template! Snippet: {snippet!r}"
+        )
+    return rendered
 
 
 def _to_id_list(encoded: Any) -> list[int]:
@@ -31,7 +110,9 @@ def _apply_template(
     }
     if tools:
         kwargs["tools"] = tools
-    encoded = tokenizer.apply_chat_template(messages, **kwargs)
+    encoded = tokenizer.apply_chat_template(
+        normalize_messages_for_hf_template(messages), **kwargs
+    )
     return _to_id_list(encoded)
 
 

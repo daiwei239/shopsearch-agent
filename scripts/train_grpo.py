@@ -24,7 +24,10 @@ from shopsearch_agent.train.grpo_core import (
     compute_group_advantages,
     select_curriculum_tasks,
 )
-from shopsearch_agent.train.masking import tokenize_chat_with_assistant_mask
+from shopsearch_agent.train.masking import (
+    normalize_messages_for_hf_template,
+    tokenize_chat_with_assistant_mask,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -213,7 +216,9 @@ def main() -> None:
             }
             if tools:
                 kwargs["tools"] = tools
-            encoded = tokenizer.apply_chat_template(messages, **kwargs)
+            encoded = tokenizer.apply_chat_template(
+                normalize_messages_for_hf_template(messages), **kwargs
+            )
             if isinstance(encoded, dict) or hasattr(encoded, "keys"):
                 input_ids = encoded["input_ids"].to(device)
             else:

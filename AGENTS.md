@@ -37,20 +37,22 @@
   - `src/shopsearch_agent/eval/`：`tasks.py`（easy/medium/hard 三层 100% 可解任务生成）、`verifier.py`（多维硬约束校验、塑形 Reward `[-1.5, 1.0]`、Badcase 标签归因、无偏 `pass^k`）
   - `scripts/init_sandbox.py`、`scripts/demo_oracle_eval.py`、`tests/test_sandbox_and_verifier.py`
   - **已验证指标**：`unittest` **7/7 通过**；`eval.jsonl`（80 题）上 **Oracle `pass^1 = 100.0%`（Reward `1.0000`）** vs **Naive `pass^1 = 22.5%`（Reward `0.3575`）**。
-- **Step 2（多轮 Agent Harness + 护栏消融 + 基线评测与轨迹采集）**：**代码已完成并全量单测通过（16/16），待 Colab vLLM 实跑 `v0` / `v1_prompt` / `v1_harness`**
+- **Step 2（多轮 Agent Harness + 护栏消融 + 基线评测与轨迹采集）**：**代码已完成并完成 16K vLLM 实测（详见 `docs/02_experiment_and_debug_log.md`）**
   - `src/shopsearch_agent/agent/`：`prompts.py`（`v0` 朴素基线与 `v1` 多步核查 Prompt）、`parser.py`（`<think>` 剥离、Hermes `<tool_call>` XML 兜底、多策略 JSON 解析）、`guardrails.py`（纯可观测提交前护栏：JSON 格式/非空商品/画像核查/社区笔记避坑/结算价一致性，严禁读取隐藏 `constraints` 或 `is_pitfall`）、`client.py`（零依赖 OpenAI 兼容 HTTP 客户端 + 重试）、`runner.py`（多轮 ReAct/Function Calling 循环、JSON 安全截断、护栏自修复重试、`max_turns` 兜底）
   - `src/shopsearch_agent/eval/report.py`（轨迹 JSONL 读写、`pass^k` / 分难度 / 工具覆盖率 / 护栏干预率 / Badcase 归因报告渲染、`export_rft_trajectories` RFT 过滤导出）
   - `scripts/run_eval.py`（批量评测 CLI，支持 `--workers`、`--resume`、`--disable-thinking`、`--guardrails`、`--max-guardrail-retries`、`--max-tool-output-chars`、`--export-rft`）与 `scripts/compare_runs.py`（多轮 `summary.json` 横向 Markdown 消融对比表）
   - `notebooks/01_colab_v0_baseline_eval.ipynb`（Colab Pro 一键拉仓库 + 启动 `Qwen2.5-3B-Instruct` / `Qwen3-4B` vLLM + 冒烟 / `v0` / `v1_prompt` `pass^3` / `v1_harness` 护栏消融 + 对比表渲染）
   - `tests/test_agent_runner_and_report.py`（离线 Mock 单元测试：解析、多跳、XML 兜底、`max_turns`、护栏自修复与重试上限、JSON 安全截断、报告与 `compare_runs.py`）
-- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**代码已完成并待 Colab L4/A100 实跑**
-  - `src/shopsearch_agent/train/`：`sft_data.py`（严格仅用 `train.jsonl` 生成 100% Verifier 校验、含避坑淘汰示范的多跳专家轨迹 + 防泄露校验）、`masking.py`（Assistant-only Observation Token Masking，mask 掉 `system/user/tool`）、`grpo_core.py`（纯 Python GRPO 组内相对优势、Schulman k3 KL 目标、课程采样与指标日志）
-  - `scripts/`：`build_sft_dataset.py`、`train_sft.py`（BF16 LoRA SFT，懒加载 GPU 依赖）、`train_grpo.py`（进程内 `LocalHFChatClient` + 冻结 `ref` LoRA 副本零额外底座显存 + 在线多轮 GRPO）、`publish_results.py`（仅回传轻量 `summary.json`/`report.md`/`grpo_metrics.jsonl` 回仓库 `results/` 并可选 `git push`）
+  - **已实测 16K 指标（80 题 `eval.jsonl`，`Qwen2.5-3B-Instruct`）**：`v0_baseline` **`pass^1 = 31.2%`**（Reward `0.3361`，`9816.5` tok） / `v1_prompt` `20.0%`（Reward `0.2580`，解析率跌至 `71.2%`） / `v1_harness` `27.5%`（Reward `0.3320`，`23589.7` tok，护栏干预 `1.73`）。
+- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**首次 `v2_sft` 试跑定位并修复了 Qwen2.5 `chat_template` 双重 JSON 序列化 Bug，全量单测 `23/23` 通过，待 Colab 清理旧目录后重跑**
+  - `src/shopsearch_agent/train/`：`sft_data.py`（严格仅用 `train.jsonl` 生成 100% Verifier 校验、含避坑淘汰示范的多跳专家轨迹 + 防泄露校验）、`masking.py`（Assistant-only Observation Token Masking + **`normalize_messages_for_hf_template()` 与 `assert_no_double_encoded_tool_args()` 防双重转义**）、`grpo_core.py`（纯 Python GRPO 组内相对优势、Schulman k3 KL 目标、课程采样与指标日志）
+  - `scripts/`：`build_sft_dataset.py`、`train_sft.py`（BF16 LoRA SFT，懒加载 GPU 依赖 + 训练前模板断言与首条 `<tool_call>` 预览）、`train_grpo.py`（进程内 `LocalHFChatClient` 已同步参数归一化 + 冻结 `ref` LoRA 副本零额外底座显存 + 在线多轮 GRPO）、`publish_results.py`（仅回传轻量 `summary.json`/`report.md`/`grpo_metrics.jsonl` 回仓库 `results/` 并可选 `git push`）
   - `notebooks/02_colab_v2_sft_coldstart.ipynb` & `notebooks/03_colab_v3_grpo_rl.ipynb`（所有代码 cell 首行均含中文 `# [Step X]` 标题注释）
-  - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、GRPO 数学与轻量同步白名单）
+  - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、**HF 模板防双重转义回归测试**、GRPO 数学与轻量同步白名单）
+  - **首次试跑记录（详见 `docs/02_experiment_and_debug_log.md`）**：L4 BF16 LoRA 实测 Observation Masking 后仅 **`8.5%`** assistant tokens（`77,488 / 913,498`）参与梯度，`val_loss` 降至 `0.0158`；但因 OpenAI 字符串 `arguments` 触发 Qwen2.5 `| tojson` 双重转义导致 `TOOL_ERROR (80/80)`、`pass^1 = 0.0%`，现已彻底修复并补充回归单测。
 - **下一步**：
-  - 等云端 16K 消融跑完后拿到 `eval_reports_16k/comparison.md`；
-  - 依次在 Colab Pro 运行 `02_colab_v2_sft_coldstart.ipynb`（产出 `v2_sft`）与 `03_colab_v3_grpo_rl.ipynb`（产出 `v3_grpo`），并用 `publish_results.py` 同步轻量结果回本地仓库；
+  - 将本次修复与实验日志 `git push` 后，在 Colab 停掉旧 vLLM、删除旧 `EVAL_DIR/v2_sft` 与 `v2_sft_harness`，重跑 `02_colab_v2_sft_coldstart.ipynb`（确认 `Template sanity check OK`），产出干净的 `v2_sft` 与 `comparison_v2.md`；
+  - 继续在 Colab Pro 运行 `03_colab_v3_grpo_rl.ipynb`（产出 `v3_grpo`），并用 `publish_results.py` 同步轻量结果回本地仓库；
   - Step 4 实现 Contextual Bandit 动态路由，输出「效果-成本-延迟」帕累托曲线。
 
 ---
@@ -64,6 +66,7 @@
 5. **生成数据不入库**：`data/sandbox.db` 与 `data/tasks/*.jsonl` 已加入 `.gitignore`，通过脚本确定性重建。
 6. **教学沟通习惯**：用户同时在通过这个仓库学习 Agent 算法设计；讲解改动时尽量按 **“设计动机 → 核心代码 → 面试怎么讲”** 组织，避免冗长逐行念代码。
 7. **Notebook 代码 Cell 首行标题**：所有 `.ipynb` 的代码 cell 第一行必须写清晰的中文 `# [Step X] ...` 标题注释，方便在编辑器中直接一眼看清每个 cell 的作用。
+8. **HF `apply_chat_template` 参数归一化红线**：凡调用 `tokenizer.apply_chat_template(...)` 渲染包含 `tool_calls` 的消息时，**必须**先通过 `normalize_messages_for_hf_template()` 将 OpenAI 风格 JSON 字符串 `arguments` 转为 `dict`（防止 Qwen2.5 Jinja `| tojson` 双重转义）；SFT 训练前必须保留 `assert_no_double_encoded_tool_args()` fail-fast 断言。
 
 ---
 

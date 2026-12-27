@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -14,7 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shopsearch_agent.sandbox.tools import SandboxToolkit
-from shopsearch_agent.train.masking import tokenize_chat_with_assistant_mask
+from shopsearch_agent.train.masking import (
+    assert_no_double_encoded_tool_args,
+    tokenize_chat_with_assistant_mask,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -108,6 +112,16 @@ def main() -> None:
     tool_schemas = SandboxToolkit.get_openai_tool_schemas()
     train_raw = _load_jsonl(Path(args.train_file))
     val_raw = _load_jsonl(Path(args.val_file)) if args.val_file and Path(args.val_file).exists() else []
+
+    if train_raw:
+        rendered_preview = assert_no_double_encoded_tool_args(
+            tokenizer, train_raw[0]["messages"], tools=tool_schemas
+        )
+        tc_match = re.search(r"<tool_call>.*?</tool_call>", rendered_preview, flags=re.DOTALL)
+        if tc_match:
+            print(f"Template sanity check OK. First tool_call:\n{tc_match.group(0)}")
+        else:
+            print("Template sanity check OK (no <tool_call> block in first sample).")
 
     print(f"Tokenizing with assistant-only observation masking: train={len(train_raw)}, val={len(val_raw)}")
     train_ds = [

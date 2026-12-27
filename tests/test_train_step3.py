@@ -23,7 +23,11 @@ from shopsearch_agent.train.grpo_core import (
     compute_grpo_objective_scalar,
     select_curriculum_tasks,
 )
-from shopsearch_agent.train.masking import tokenize_chat_with_assistant_mask
+from shopsearch_agent.train.masking import (
+    assert_no_double_encoded_tool_args,
+    normalize_messages_for_hf_template,
+    tokenize_chat_with_assistant_mask,
+)
 from shopsearch_agent.train.sft_data import build_sft_dataset
 
 
@@ -161,6 +165,106 @@ class TestTrainStep3(unittest.TestCase):
         # Curriculum sampling returns requested batch size
         sampled = select_curriculum_tasks(self.train_tasks, batch_size=6, rng=random.Random(7))
         self.assertEqual(len(sampled), 6)
+
+    def test_hf_template_normalization_prevents_double_encoded_tool_args(self) -> None:
+        class QwenLikeTokenizer:
+            """Replicates Qwen2.5 Jinja `tool_call.arguments | tojson` behavior."""
+
+            def apply_chat_template(
+                self,
+                messages: list[dict[str, Any]],
+                tools: list[dict[str, Any]] | None = None,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+            ) -> str:
+                parts: list[str] = []
+                for m in messages:
+                    for tc in m.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        args_json = json.dumps(fn.get("arguments"), ensure_ascii=False)
+                        parts.append(
+                            f'<tool_call>\n{{"name": "{fn.get("name")}", "arguments": {args_json}}}\n</tool_call>'
+                        )
+                return "\n".join(parts)
+
+        class BrokenDoubleEncodingTokenizer:
+            def apply_chat_template(
+                self,
+                messages: list[dict[str, Any]],
+                tools: list[dict[str, Any]] | None = None,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+            ) -> str:
+                return '<tool_call>\n{"name": "get_user_profile", "arguments": "{\\"user_id\\": \\"U005\\"}"}\n</tool_call>'
+
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_user_profile",
+                            "arguments": '{"user_id": "U005"}',
+                        },
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "search_products",
+                            "arguments": {"category": "露营装备"},
+                        },
+                    },
+                    {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {
+                            "name": "bad_call",
+                            "arguments": "{not valid json",
+                        },
+                    },
+                ],
+            },
+        ]
+
+        norm = normalize_messages_for_hf_template(messages)
+        # Original messages must NOT be mutated
+        self.assertIsInstance(messages[2]["tool_calls"][0]["function"]["arguments"], str)
+        # Valid JSON string -> dict
+        self.assertEqual(
+            norm[2]["tool_calls"][0]["function"]["arguments"], {"user_id": "U005"}
+        )
+        # Dict stays untouched
+        self.assertEqual(
+            norm[2]["tool_calls"][1]["function"]["arguments"], {"category": "露营装备"}
+        )
+        # Malformed JSON string is safely left as-is
+        self.assertEqual(
+            norm[2]["tool_calls"][2]["function"]["arguments"], "{not valid json"
+        )
+
+        # Clean Qwen-like rendering passes sanity check without double-encoding
+        qwen_msgs = [messages[0], messages[1], {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [messages[2]["tool_calls"][0]],
+        }]
+        rendered = assert_no_double_encoded_tool_args(
+            QwenLikeTokenizer(), qwen_msgs, tools=[{"type": "function"}]
+        )
+        self.assertIn('"arguments": {"user_id": "U005"}', rendered)
+        self.assertNotIn('\\"user_id\\"', rendered)
+
+        # Double-encoded output MUST fail fast with ValueError
+        with self.assertRaises(ValueError):
+            assert_no_double_encoded_tool_args(
+                BrokenDoubleEncodingTokenizer(), qwen_msgs, tools=[{"type": "function"}]
+            )
 
     def test_publish_results_copies_only_lightweight_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

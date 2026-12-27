@@ -27,7 +27,8 @@
 ├── requirements-colab.txt                 # Colab Pro GPU 训练依赖说明
 ├── docs/
 │   ├── 00_rl_core_for_agents.md           # Step 0：业务 Agent 视角精简 RL 底座笔记
-│   └── 01_architecture_and_roadmap.md     # 架构图、工具规范、Verifier 设计与 3 账号 Colab 策略
+│   ├── 01_architecture_and_roadmap.md     # 架构图、工具规范、Verifier 设计与 3 账号 Colab 策略
+│   └── 02_experiment_and_debug_log.md     # 实测消融结果与排障复盘日志（含 Qwen2.5 双重转义 Case #001）
 ├── notebooks/
 │   ├── 00_colab_art_smoke_test.ipynb      # Step 0：Colab Pro 冒烟测试 & OpenPipe/ART 适配模板
 │   └── 01_colab_v0_baseline_eval.ipynb    # Step 2：Colab Pro vLLM 基线评测、护栏消融与轨迹采集
@@ -92,13 +93,13 @@ python scripts/compare_runs.py --help
 
 ---
 
-## 五、实验记录总表（待后续实验回填）
+## 五、实验记录总表（持续回填，详见 `docs/02_experiment_and_debug_log.md`）
 
-| 版本 | 方案说明 | 模型 | `pass^1` | `pass^3` | Avg Reward | Avg Tool Calls | Avg Cost / 题 | 主要 Badcase |
+| 版本 | 方案说明 | 模型 | `pass^1` | `pass^3` | Avg Reward | Avg Tool Calls | Avg Tokens / 题 | 主要 Badcase |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `v0` | Base ReAct / FC Baseline (`--prompt-version v0`) | — | — | — | — | — | — | — |
-| `v1_prompt` | 多步核查 Prompt (`--prompt-version v1`) | — | — | — | — | — | — | — |
-| `v1_harness` | + 可观测提交前护栏 (`--prompt-version v1 --guardrails`) | — | — | — | — | — | — | — |
-| `v2` | 轨迹筛选 + SFT / RFT 冷启动 | Qwen-3B/4B | — | — | — | — | — | — |
-| `v3` | 多轮在线 GRPO（RLVR + 步数惩罚） | Qwen-3B/4B | — | — | — | — | — | — |
+| `v0_baseline` | Base ReAct / FC Baseline (`--prompt-version v0`) | `Qwen2.5-3B-Instruct` | 31.2% | — | 0.3361 | 4.53 | 9816.5 | `PICKED_PITFALL_ITEM` (37) |
+| `v1_prompt` | 多步核查 Prompt (`--prompt-version v1`) | `Qwen2.5-3B-Instruct` | 20.0% | — | 0.2580 | 4.83 | 10006.5 | `PICKED_PITFALL_ITEM` (27) |
+| `v1_harness` | + 可观测提交前护栏 (`--prompt-version v1 --guardrails`) | `Qwen2.5-3B-Instruct` | 27.5% | — | 0.3320 | 7.08 | 23589.7 | `EXCESSIVE_TOOL_CALLS` (26) |
+| `v2_sft` | 多跳专家轨迹 LoRA SFT 冷启动（待修复重跑） | `Qwen2.5-3B-Instruct` | — | — | — | — | — | — |
+| `v3_grpo` | 多轮在线 GRPO（RLVR + 步数惩罚） | `Qwen2.5-3B-Instruct` | — | — | — | — | — | — |
 | `v4` | + Contextual Bandit 动态路由 | 混合路由 | — | — | — | — | — | — |
