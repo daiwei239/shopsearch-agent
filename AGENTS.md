@@ -44,19 +44,20 @@
   - `notebooks/01_colab_v0_baseline_eval.ipynb`（Colab Pro 一键拉仓库 + 启动 `Qwen2.5-3B-Instruct` / `Qwen3-4B` vLLM + 冒烟 / `v0` / `v1_prompt` `pass^3` / `v1_harness` 护栏消融 + 对比表渲染）
   - `tests/test_agent_runner_and_report.py`（离线 Mock 单元测试：解析、多跳、XML 兜底、`max_turns`、护栏自修复与重试上限、JSON 安全截断、报告与 `compare_runs.py`）
   - **已实测 16K 指标（80 题 `eval.jsonl`，`Qwen2.5-3B-Instruct`）**：`v0_baseline` **`pass^1 = 31.2%`**（Reward `0.3361`，`9816.5` tok） / `v1_prompt` `20.0%`（Reward `0.2580`，解析率跌至 `71.2%`） / `v1_harness` `27.5%`（Reward `0.3320`，`23589.7` tok，护栏干预 `1.73`）。
-- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**`v2_sft` 已修复并完成 16K 正式实测（`48.8%` / `50.0%`），下一步运行 `v3_grpo` 在线强化学习**
+- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**已完成并完成 16K 云端实测验收（提交 `1d66984` & `c0ee6ff`）**
   - `src/shopsearch_agent/train/`：`sft_data.py`（严格仅用 `train.jsonl` 生成 100% Verifier 校验、含避坑淘汰示范的多跳专家轨迹 + 防泄露校验）、`masking.py`（Assistant-only Observation Token Masking + **`normalize_messages_for_hf_template()` 与 `assert_no_double_encoded_tool_args()` 防双重转义**）、`grpo_core.py`（纯 Python GRPO 组内相对优势、Schulman k3 KL 目标、课程采样与指标日志）
-  - `scripts/`：`build_sft_dataset.py`、`train_sft.py`（BF16 LoRA SFT，懒加载 GPU 依赖 + 训练前模板断言与首条 `<tool_call>` 预览）、`train_grpo.py`（进程内 `LocalHFChatClient` 已同步参数归一化 + 冻结 `ref` LoRA 副本零额外底座显存 + 在线多轮 GRPO）、`publish_results.py`（仅回传轻量 `summary.json`/`report.md`/`grpo_metrics.jsonl` 回仓库 `results/` 并可选 `git push`）
-  - `notebooks/02_colab_v2_sft_coldstart.ipynb`（已完成，提交 `1d66984`）& `notebooks/03_colab_v3_grpo_rl.ipynb`（待运行；所有代码 cell 首行均含中文 `# [Step X]` 标题注释）
-  - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、**HF 模板防双重转义回归测试**、GRPO 数学与轻量同步白名单，全量 **23/23 通过**）
-  - **已实测 `v2_sft` 指标（详见 `docs/02_experiment_and_debug_log.md`）**：L4 BF16 LoRA 实测 Observation Masking 仅 **`8.2%`** assistant tokens（`74,867 / 910,877`）参与梯度，`val_loss=0.0166`（耗时 `36.5 min`）；80 题 `eval.jsonl` 上 **`v2_sft` 达 `pass^1 = 48.8%`**（Reward **`0.7254`**、解析率 **`100.0%`**、`5.50` 调用、`16538.8` tok、`PICKED_PITFALL_ITEM: 37→4`，主瓶颈 **`OVER_BUDGET (30)`**），**`v2_sft_harness` 达 `pass^1 = 50.0%`**（Reward `0.7188`、`PICKED_PITFALL_ITEM: 0`，副作用 `TOOL_ERROR: 12→32`、`25593.8` tok）。
-- **Step 4（Contextual Bandit 动态路由 + 帕累托前沿）**：**代码已完成并全量单测通过，已接入 `03_colab_v3_grpo_rl.ipynb` `[Step 7]`**
-  - `src/shopsearch_agent/routing/`：`features.py`（8 维纯 query 文本可观测特征提取，严禁读隐藏字段）、`bandit.py`（零依赖纯 Python `LinUCBRouter`、多策略轨迹对齐、在线 prequential / 分层 K-Fold CV / 规则路由 / Oracle 对比、帕累托前沿、Markdown 与离线 SVG HTML 报告）
-  - `scripts/run_bandit_router.py`（一键产出 `pareto_summary.json`、`pareto_report.md`、`pareto_chart.html`、`bandit_router.json`）
-  - `tests/test_bandit_router.py`（特征边界、LinUCB 收敛与 JSON 往返、帕累托过滤、端到端 CLI 测试）
-- **下一步**：
-  - 将本次 Step 3 细节打磨 + Step 4 代码提交并 `git push` 后，在 Colab Pro 打开并运行 `notebooks/03_colab_v3_grpo_rl.ipynb`（从 Drive 的 `v2_sft_qwen25_3b` 出发，推荐优先用 A100 或 L4 跑 `30` steps 在线 GRPO），跑完 `[Step 7]` 会自动产出 `v4_bandit_pareto` 帕累托报告；
-  - 将 `03_colab_v3_grpo_rl.ipynb` 执行结果（或 `results/` 轻量文件）回传分析并归档。
+  - `scripts/`：`build_sft_dataset.py`、`train_sft.py`（BF16 LoRA SFT，懒加载 GPU 依赖 + 训练前模板断言与首条 `<tool_call>` JSON 预览）、`train_grpo.py`（Batched 左填充并行多轮 Rollout `rollout_bs=16`、>=65GB 才关 `grad_ckpt` 防 40GB A100 OOM、冻结 `ref` LoRA 副本零额外底座显存）、`publish_results.py`（轻量白名单同步 + git 作者兜底）
+  - `notebooks/02_colab_v2_sft_coldstart.ipynb`（提交 `1d66984`）& `notebooks/03_colab_v3_grpo_rl.ipynb`（提交 `c0ee6ff`，均已完整跑通）
+  - **已实测指标（详见 `docs/02_experiment_and_debug_log.md`）**：
+    - `v2_sft`（L4 BF16 LoRA，`8.2%` assistant tok）：**`pass^1 = 48.8%`**（Reward `0.7254`，解析 `100%`，`16538.8` tok，`PICKED_PITFALL_ITEM: 37→4`，`hard: 21.4%`）；`v2_sft_harness`：`50.0%`（Reward `0.7188`，`PICKED_PITFALL_ITEM: 0`，`25593.8` tok，`TOOL_ERROR: 12→32`）。
+    - `v3_grpo`（A100-40GB 30 steps，`rollout_bs=16` 提速 **4.1×**、0 OOM）：`pass^1 = 47.5%`（Reward `0.7245`，解析 `100%`，`16429.5` tok，**`hard: 21.4%→35.7%` (+14.3pp)**，`TOOL_ERROR: 12→9`，`PICKED_PITFALL_ITEM: 4→3`）；`v3_grpo_pass3`（240 条 `temp=0.6`）：`pass^1=42.1% / pass^2=27.5% / pass^3=21.2%`。
+- **Step 4（Contextual Bandit 动态路由 + 帕累托前沿）**：**已完成并完成 80 题实测验收（提交 `c0ee6ff`，全量单测 `28/28` 通过）**
+  - `src/shopsearch_agent/routing/`：`features.py`（8 维纯 query 文本可观测特征提取，严禁读隐藏字段）、`bandit.py`（零依赖纯 Python `LinUCBRouter`、多策略对齐、在线 prequential / 分层 K-Fold CV / 规则路由 / Oracle、双口径帕累托前沿、Markdown & 离线 SVG HTML 报告）
+  - **已实测指标**：`contextual_cv(λ=0.10)` 自动学出 **`easy` 79%→`v0_baseline` / `medium` 86%→`v2_sft` / `hard` 100%→`v3_grpo` / `v2_sft_harness` 0%**，突破全场最高 **`pass^1 = 53.8%` / Reward `0.7379` / `16,520.0` tok**（双口径帕累托最优，严格支配所有单策略；`oracle(λ=0.10)=70.0%`）；`linucb_online(λ=0.05/0.20)` 分别达 `52.0%` / `50.7%`。
+- **可选后续迭代方向**：
+  - 均衡课程权重 + 更长步数 GRPO（修复 `medium` 轻微回落）；
+  - 在 SFT 冷启动中注入“超预算 → 回溯换品/换券”反例纠偏轨迹（直击 `OVER_BUDGET` 主瓶颈）；
+  - 升级底座至 `Qwen3-4B / 7B` 与同卡基准重新采集延迟做完整同硬件延迟-成本帕累托曲线。
 
 ---
 

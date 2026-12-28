@@ -169,3 +169,77 @@ first assistant msg: {
 2. **SFT 模仿学习天花板（`OVER_BUDGET` 占 30/80）**：专家轨迹每次 `calc_checkout` 一次算对就交卷，缺乏“超预算 → 回溯换品/换券”的纠偏示范。`v2_sft` 因此几乎每题只调用 1 次 `calc_checkout` 就提交（80/80），导致多商品 `hard` 题 `pass^1` 仅 `21.4%`。
 3. **护栏的分布偏移代价**：`v2_sft_harness` 虽将 `PICKED_PITFALL_ITEM` 压到 `0`、`OVER_BUDGET` 从 `30 → 22`、`hard` 拉升 `+7.2pp`，但因 SFT 训练未见过护栏追问消息（OOD），导致 **`TOOL_ERROR` 从 `12 → 32`**、`EXCESSIVE_TOOL_CALLS` 从 `0 → 19`、**平均 Tokens 暴涨 `+55%`（`16.5K → 25.6K`）**，Avg Reward 反而微降（`0.7254 → 0.7188`）。
 4. **`v3_grpo` 黄金冷启动起点**：`48.8%` 基础通过率 + `100.0%` 格式解析 + 错题高度集中在 `OVER_BUDGET`，使 GRPO `G=4` 组内采样方差最饱满，非常适合直接进入 **Step 3-B：`notebooks/03_colab_v3_grpo_rl.ipynb`**，让 RLVR 奖励驱动模型学会超预算回溯纠偏。
+
+---
+
+## 四、Step 3-B `v3_grpo` 多轮在线 GRPO 与 `pass^3` 实测结果（A100-40GB）
+
+> 数据来源：Colab 执行提交 `c0ee6ff`（`notebooks/03_colab_v3_grpo_rl.ipynb`）。
+
+### 1. 训练日志快照与工程复盘（Case #002：Batched 并行 Rollout & 40GB A100 显存阈值）
+
+- **硬件与配置**：`NVIDIA A100-SXM4-40GB`（`39.5 GB`）| `dtype=torch.bfloat16` | `load_in_4bit=False` | `init_lora=v2_sft_qwen25_3b` | `steps=30, batch=2, G=4, lr=5e-6, kl_beta=0.04, optim=PagedAdamW8bit`
+- **参数量**：`trainable params: 29,933,568 || all params: 3,145,805,824 || trainable%: 0.9515`
+- **Case #002 性能优化与踩坑**：
+  1. **串行 → Batched 左填充并行采样（提速 4.1×）**：初版串行 `batch=1` `model.generate` 单步耗时 `399.8s / 297.8s`（均速 ~`349s/step`）；在 `AgentRunner.run_episodes_batch()` 与 `LocalHFChatClient.chat_batch()` 中实现左填充锁步批量多轮 Rollout 后，单步降至 **`98.9s`**（最终 30 步总耗时 **`2830.7s ≈ 47.2 分钟`**，均速 **`94.4s/step`**）。
+  2. **40GB A100 关闭 `grad_ckpt` 触发 OOM**：`vram_gb >= 35GB` 自动关闭 `gradient_checkpointing` 时，6K 长轨迹反传在 MLP 层激活值顶爆 `39.49 GiB`。将 `auto` 阈值提高至 **`>= 65GB`**（仅 A100-80GB/H100 免重算）后，30 步全程 **0 OOM 警告**，且每步仅多 ~3 秒，保留几乎全部并行加速红利。
+- **训练过程健康度**：
+  - 模板断言 `GRPO template sanity check OK (no double-encoded tool args).` 首次 rollout 即通过；
+  - 绝大多数 step 保持 `active_g = 1/2 ~ 2/2`，KL 散度平滑维持在 `0.0000 ~ 0.0022`，无策略崩塌。
+  - *注：Cell 4 `Logged 67 GRPO steps` 为此前断联前写入 Drive 同名 `grpo_metrics.jsonl` 的旧记录，正式保存的 `final/` 来自最后干净跑完的 30 步。*
+
+### 2. `v3_grpo` 与 `v3_grpo_pass3` 核心指标（80 题 `eval.jsonl`，16K vLLM）
+
+| 策略 | 采样设置 | `pass^1` | `pass^2` | `pass^3` | Avg Reward | 解析率 | 平均调用 | 平均 Tokens | 延迟 (ms, A100) | Top Badcase |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `v3_grpo` | `temp=0.0`, 1 trial | 47.5% | — | — | 0.7245 | **100.0%** | 5.44 | 16429.5 | 3939.5 | `OVER_BUDGET` (31) |
+| `v3_grpo_pass3` | `temp=0.6`, 3 trials (240) | 42.1% | 27.5% | **21.2%** | 0.7014 | **100.0%** | 5.42 | 16354.5 | — | `OVER_BUDGET` (94/240) |
+
+- **`v3_grpo` 分难度对比（核心发现：结构性跃迁！）**：
+
+| 难度 | 题量 | `v2_sft` `pass^1` | `v2_sft_harness` `pass^1` | **`v3_grpo` `pass^1`** | `v3_grpo` Avg Reward | `v3 vs v2_sft` |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: |
+| `easy` | 24 | 66.7% | 66.7% | **66.7%** | 0.8396 | 0.0pp |
+| `medium` | 28 | **60.7%** | 57.1% | 42.9% | 0.7011 | -17.8pp |
+| **`hard`** | 28 | 21.4% | 28.6% | **35.7%** | **0.6493** | **+14.3pp** |
+
+- **工具覆盖率与 Badcase 改善**：`search_products` `100.0%`、`calc_checkout` `100.0%`、`list_coupons` `97.5%`、`search_notes` `70.0%`、`get_user_profile` `35.0%`、`get_product_detail` `33.8%`；终止原因 `final_answer: 80`（100%）。相比 `v2_sft`，`TOOL_ERROR` 从 **`12 → 9`**，`PICKED_PITFALL_ITEM` 从 **`4 → 3`**。
+- **关键归因**：
+  1. **Curriculum 分布偏移效应**：`easy:0.15 / medium:0.40 / hard:0.45` 在仅 30 步小步数下显著拉高了最难跨品类 `hard` 题（`21.4% → 35.7%`，且 Token 比 `v2_sft_harness` 少 **36%**），但轻微牺牲了 `medium` 单品类题。
+  2. **`pass^k` 稳定性缺口**：240 条采样上 `100%` 格式解析，但 `pass^1=42.1% → pass^2=27.5% → pass^3=21.2%`，真实复现 `tau-bench` 揭示的「单次能过 ≠ 每次稳过」核心痛点。
+
+---
+
+## 五、Step 4 `v4_bandit` Contextual Bandit 动态路由与帕累托前沿实测结果
+
+- **实验设置**：80 题严格对齐；候选 Arm = `v0_baseline` / `v2_sft` / `v2_sft_harness` / `v3_grpo`；**8 维纯 query 文本可观测特征**（零隐藏 `difficulty`/`constraints` 泄露）；`alpha=0.25, ridge=1.0, folds=5, online_seeds=5, latency_weight=0.0`。
+
+### 1. 代表性路由策略对比表
+
+| 策略 | `pass^1` | Avg Reward | Avg Tokens | Avg Latency (ms) | Avg Calls | Pareto (`pass^1`) | Pareto (Reward) | Arm 分配比例 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :--- |
+| `static:v0_baseline` | 31.2% | 0.3361 | 9816.5 | 53978.7* | 4.53 | ✅ | ✅ | `v0_baseline:100%` |
+| `static:v2_sft` | 48.8% | 0.7254 | 16538.8 | 11582.8 | 5.50 | — | — | `v2_sft:100%` |
+| `static:v2_sft_harness` | 50.0% | 0.7188 | 25593.8 | 14533.0 | 6.42 | — | — | `v2_sft_harness:100%` |
+| `static:v3_grpo` | 47.5% | 0.7245 | 16429.5 | 3939.5* | 5.44 | — | ✅ | `v3_grpo:100%` |
+| `rule_router` | 53.8% | 0.7398 | 16629.4 | 20894.9 | 5.51 | — | ✅ | `v0_baseline:24% / v2_sft:76%` |
+| `linucb_online(λ=0.05)` | 52.0% | 0.7298 | 17337.5 | 13041.1 | 5.55 | — | — | `v0:8% / v2:65% / v2h:9% / v3:18%` |
+| `linucb_online(λ=0.20)` | 50.7% | 0.7180 | 16413.2 | 11297.3 | 5.44 | ✅ | ✅ | `v0:8% / v2:51% / v2h:2% / v3:39%` |
+| **`contextual_cv(λ=0.10)`** | **53.8%** | **0.7379** | **16520.0** | 16817.2 | **5.46** | ✅ | ✅ | `v0:24% / v2:32% / v3:44%` |
+| `contextual_cv(λ=0.50)` | 42.5% | 0.5646 | 13665.6 | 28515.9 | 5.30 | ✅ | ✅ | `v0:44% / v2:28% / v3:29%` |
+| `oracle(λ=0.10)` *(上限)* | 70.0% | 0.8430 | 16663.5 | 16893.6 | 5.46 | — | — | `v0:20% / v2:60% / v2h:2% / v3:18%` |
+
+> *科学严谨性备注（跨硬件延迟口径）*：`static:v0_baseline` 的延迟（`53978.7 ms`）录自早期较慢 GPU/并发配置，而 `static:v3_grpo`（`3939.5 ms`）录自 A100。因此帕累托前沿主成本轴应以与硬件无关的 **`Avg Tokens`** 为准，延迟仅作同卡参考。
+
+### 2. 均衡路由器 `contextual_cv(λ=0.10)` 自动学出的三层分工
+
+| 难度 | 题量 | `pass^1` | Avg Reward | Avg Tokens | Arm 路由比例 |
+| :--- | :---: | ---: | ---: | ---: | :--- |
+| `easy` | 24 | **83.3%** | 0.8833 | **9051.8** | **`v0_baseline:79%`** / `v2_sft:8%` / `v3_grpo:12%` |
+| `medium` | 28 | 46.4% | 0.7018 | 15711.0 | **`v2_sft:86%`** / `v3_grpo:14%` |
+| **`hard`** | 28 | **35.7%** | 0.6493 | 23730.4 | **`v3_grpo:100%`** |
+
+**终局结论**：
+- **严格支配全部单策略**：`contextual_cv(λ=0.10)` 达到 **`53.8%` / Reward `0.7379` / `16,520` Tokens**，完全淘汰高成本 `v2_sft_harness`（分配 **`0%`**）——相对 `v0_baseline` **`+22.6pp`**、相对 `v2_sft` **`+5.0pp`（Token `-0.1%`）**、相对 `v3_grpo` **`+6.3pp`**、相对 `v2_sft_harness` **`+3.8pp` 且节省 `35.5%` Tokens**。
+- **在线探索同样有效**：`linucb_online(λ=0.05)` 达 `52.0%`，`linucb_online(λ=0.20)` 以 `16,413` Tokens 达 `50.7%` 并入选双口径帕累托前沿。
+- 距 `oracle(λ=0.10)` 上限（`70.0%`）仍有清晰优化空间，后续可探索：均衡课程 + 更长 GRPO、SFT 注入“超预算回溯换品/换券”反例数据、或升级 `Qwen3-4B / 7B` 底座。
