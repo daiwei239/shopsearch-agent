@@ -51,6 +51,7 @@ def _execute_turn(
     planned_calls: list[tuple[str, dict[str, Any]]],
     turn_idx: int,
     max_tool_output_chars: int,
+    assistant_content: str = "",
 ) -> list[dict[str, Any]]:
     """Append an assistant tool_calls turn and matching truncated tool observations."""
     tc_objs: list[dict[str, Any]] = []
@@ -60,7 +61,7 @@ def _execute_turn(
     messages.append(
         {
             "role": "assistant",
-            "content": "",
+            "content": assistant_content,
             "tool_calls": tc_objs,
         }
     )
@@ -132,6 +133,55 @@ def _all_ref_within_unit_price(
     return True
 
 
+def _build_clean_cot_budget_note(
+    conn: sqlite3.Connection,
+    ref_pids: list[str],
+    ref_cids: list[str],
+    max_budget: float,
+    rejected_decoy_pid: str | None,
+    need_notes: bool,
+) -> str:
+    """Build a compact 2-line Chinese arithmetic scratchpad before calc_checkout.
+
+    Uses only observable product prices (already retrieved by prior tool calls)
+    and deterministic checkout math — never reads or leaks hidden `is_pitfall` flags.
+    """
+    price_parts: list[str] = []
+    for pid in ref_pids:
+        row = conn.execute(
+            "SELECT price FROM products WHERE product_id = ?;", (pid,)
+        ).fetchone()
+        if row is not None:
+            price_parts.append(f"{pid}(¥{float(row['price']):.2f})")
+        else:
+            price_parts.append(pid)
+
+    chk = evaluate_checkout(conn, ref_pids, ref_cids)
+    subtotal = float(chk["original_total"])
+    discount = float(chk["discount_total"])
+    final_price = float(chk["final_price"])
+    items_str = " + ".join(price_parts)
+
+    if rejected_decoy_pid is not None:
+        line1 = f"筛查确认：已淘汰避坑项 {rejected_decoy_pid}，选中 {items_str}，原价合计 ¥{subtotal:.2f}。"
+    elif need_notes:
+        line1 = f"筛查确认：已核查无避坑/缺货项，选中 {items_str}，原价合计 ¥{subtotal:.2f}。"
+    else:
+        line1 = f"筛查确认：选中 {items_str}，原价合计 ¥{subtotal:.2f}。"
+
+    if ref_cids:
+        line2 = (
+            f"预算心算：叠加券 {ref_cids} 预计减 ¥{discount:.2f}，"
+            f"预计实付 ¥{final_price:.2f} <= 预算 ¥{max_budget:.2f}，调用 calc_checkout 精算确认。"
+        )
+    else:
+        line2 = (
+            f"预算心算：无需用券，预计实付 ¥{final_price:.2f} <= 预算 ¥{max_budget:.2f}，"
+            "调用 calc_checkout 精算确认。"
+        )
+    return f"{line1}\n{line2}"
+
+
 def generate_expert_trajectory(
     conn: sqlite3.Connection,
     task: ShoppingTask,
@@ -141,6 +191,7 @@ def generate_expert_trajectory(
     max_efficient_calls: int = 8,
     backtrack_budget_prob: float = 0.0,
     use_max_price_filter: bool = False,
+    clean_cot: bool = False,
 ) -> dict[str, Any] | None:
     """Generate a verified multi-hop expert SFT trajectory record for one task.
 
@@ -334,12 +385,25 @@ def generate_expert_trajectory(
             )
 
     turn_idx += 1
+    checkout_cot = (
+        _build_clean_cot_budget_note(
+            conn,
+            ref_pids=ref_pids,
+            ref_cids=ref_cids,
+            max_budget=c.max_budget,
+            rejected_decoy_pid=rejected_decoy_pid,
+            need_notes=need_notes,
+        )
+        if clean_cot
+        else ""
+    )
     checkout_res = _execute_turn(
         toolkit,
         messages,
         [("calc_checkout", {"product_ids": ref_pids, "coupon_ids": ref_cids})],
         turn_idx,
         max_tool_output_chars,
+        assistant_content=checkout_cot,
     )[0]
     final_price = float(checkout_res["final_price"])
 
@@ -396,6 +460,7 @@ def generate_expert_trajectory(
         "num_tool_calls": len(toolkit.call_log),
         "rejected_pitfall_decoy": rejected_decoy_pid is not None,
         "budget_backtrack_kind": backtrack_kind,
+        "has_clean_cot": bool(clean_cot),
         "messages": messages,
     }
 
@@ -442,6 +507,7 @@ def build_sft_dataset(
     mix_rft_path: str | Path | None = None,
     backtrack_budget_prob: float = 0.0,
     use_max_price_filter: bool = False,
+    clean_cot: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build stratified train/val SFT records strictly from training tasks."""
     if not allow_non_train:
@@ -466,6 +532,7 @@ def build_sft_dataset(
             max_tool_output_chars=max_tool_output_chars,
             backtrack_budget_prob=backtrack_budget_prob,
             use_max_price_filter=use_max_price_filter,
+            clean_cot=clean_cot,
         )
         if rec is None:
             skipped_ids.append(task.task_id)
@@ -529,6 +596,8 @@ def build_sft_dataset(
         ),
         "backtrack_budget_prob": backtrack_budget_prob,
         "use_max_price_filter": use_max_price_filter,
+        "clean_cot": bool(clean_cot),
+        "clean_cot_count": sum(1 for r in records if r.get("has_clean_cot")),
         "by_difficulty_total": dict(Counter(r["difficulty"] for r in records)),
         "by_difficulty_train": dict(Counter(r["difficulty"] for r in train_records)),
         "by_difficulty_val": dict(Counter(r["difficulty"] for r in val_records)),

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shopsearch_agent.agent.client import LLMResponse
-from shopsearch_agent.agent.parser import extract_xml_tool_calls
+from shopsearch_agent.agent.parser import extract_xml_tool_calls, strip_xml_tool_calls
 from shopsearch_agent.agent.runner import AgentRunner
 from shopsearch_agent.eval.tasks import load_tasks_jsonl
 from shopsearch_agent.sandbox.schema import init_db
@@ -305,8 +305,9 @@ def main() -> None:
                     comp_len = len(gen_ids)
                     text = tokenizer.decode(gen_ids, skip_special_tokens=True)
                     tool_calls = extract_xml_tool_calls(text) if tools else []
-                    # Keep content empty when tool_calls extracted so apply_chat_template won't duplicate XML
-                    clean_content = "" if tool_calls else text
+                    # Strip <tool_call> XML blocks so apply_chat_template won't duplicate them,
+                    # while preserving any concise pre-call Clean CoT reasoning for GRPO logprobs.
+                    clean_content = strip_xml_tool_calls(text) if tool_calls else text
                     results.append(
                         LLMResponse(
                             content=clean_content,

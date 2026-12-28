@@ -132,6 +132,68 @@ class TestTrainStep3(unittest.TestCase):
             "Expected at least one trajectory with over-budget first calc_checkout and compliant final calc_checkout",
         )
 
+    def test_expert_sft_clean_cot_passes_verifier_and_masks_correctly(self) -> None:
+        class QwenLikeTokenizer:
+            def apply_chat_template(
+                self,
+                messages: list[dict[str, Any]],
+                tools: list[dict[str, Any]] | None = None,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+            ) -> str:
+                parts: list[str] = []
+                for m in messages:
+                    content = str(m.get("content") or "")
+                    if content:
+                        parts.append(content)
+                    for tc in m.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        args_json = json.dumps(fn.get("arguments"), ensure_ascii=False)
+                        parts.append(
+                            f'<tool_call>\n{{"name": "{fn.get("name")}", "arguments": {args_json}}}\n</tool_call>'
+                        )
+                return "\n".join(parts)
+
+        train_recs, val_recs, stats = build_sft_dataset(
+            self.conn,
+            self.train_tasks,
+            seed=42,
+            val_ratio=0.10,
+            prompt_version="v1",
+            backtrack_budget_prob=0.0,
+            use_max_price_filter=True,
+            clean_cot=True,
+        )
+        self.assertEqual(stats["pass_rate"], 1.0, f"Skipped: {stats['skipped_task_ids']}")
+        self.assertEqual(stats["budget_backtrack_count"], 0)
+        self.assertTrue(stats["clean_cot"])
+        self.assertEqual(stats["clean_cot_count"], len(self.train_tasks))
+
+        for rec in train_recs + val_recs:
+            msgs = rec["messages"]
+            found_cot_checkout = False
+            for m in msgs:
+                if m.get("role") == "tool":
+                    self.assertNotIn("is_pitfall", str(m.get("content", "")))
+                    self.assertNotIn("pitfall_reason", str(m.get("content", "")))
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    if any(
+                        (tc.get("function") or {}).get("name") == "calc_checkout"
+                        for tc in m["tool_calls"]
+                    ):
+                        content = str(m.get("content") or "")
+                        self.assertIn("筛查确认", content)
+                        self.assertIn("预算心算", content)
+                        self.assertNotIn("is_pitfall", content)
+                        found_cot_checkout = True
+            self.assertTrue(found_cot_checkout, f"Missing Clean CoT calc_checkout turn in {rec['task_id']}")
+
+        rendered = assert_no_double_encoded_tool_args(
+            QwenLikeTokenizer(), train_recs[0]["messages"], tools=[{"type": "function"}]
+        )
+        self.assertIn("预算心算", rendered)
+        self.assertNotIn('\\"product_ids\\"', rendered)
+
     def test_assistant_token_masking_masks_observations_only(self) -> None:
         tok = FakeTokenizer()
         messages = [

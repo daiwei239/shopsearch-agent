@@ -14,7 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shopsearch_agent.agent.client import LLMResponse
-from shopsearch_agent.agent.parser import extract_xml_tool_calls, parse_recommendation
+from shopsearch_agent.agent.parser import (
+    extract_xml_tool_calls,
+    parse_recommendation,
+    strip_xml_tool_calls,
+)
 from shopsearch_agent.agent.runner import AgentRunner, _truncate_tool_payload
 from shopsearch_agent.eval.report import (
     compute_report_summary,
@@ -122,6 +126,24 @@ class TestAgentRunnerAndReport(unittest.TestCase):
         self.assertEqual(len(parsed_tcs), 2)
         self.assertEqual(parsed_tcs[0]["function"]["name"], "search_products")
         self.assertEqual(parsed_tcs[1]["function"]["name"], "list_coupons")
+
+        # 5. strip_xml_tool_calls preserves concise pre-call CoT prose
+        pure_xml = '<tool_call>\n{"name": "list_coupons", "arguments": {}}\n</tool_call>'
+        self.assertEqual(strip_xml_tool_calls(pure_xml), "")
+
+        cot_xml = (
+            "筛查确认：选中 SK002(¥168.00)，原价合计 ¥168.00。\n"
+            "预算心算：无需用券，预计实付 ¥168.00 <= 预算 ¥200.00。\n"
+            '<tool_call>\n{"name": "calc_checkout", "arguments": {"product_ids": ["SK002"], "coupon_ids": []}}\n</tool_call>'
+        )
+        self.assertEqual(
+            strip_xml_tool_calls(cot_xml),
+            "筛查确认：选中 SK002(¥168.00)，原价合计 ¥168.00。\n"
+            "预算心算：无需用券，预计实付 ¥168.00 <= 预算 ¥200.00。",
+        )
+        cot_tcs = extract_xml_tool_calls(cot_xml)
+        self.assertEqual(len(cot_tcs), 1)
+        self.assertEqual(cot_tcs[0]["function"]["name"], "calc_checkout")
 
     def test_runner_multihop_hard_task_passes(self) -> None:
         hard_task = next(t for t in self.tasks if t.difficulty == "hard")

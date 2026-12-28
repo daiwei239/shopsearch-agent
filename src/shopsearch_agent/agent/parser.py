@@ -33,6 +33,13 @@ def strip_think_blocks(text: str) -> str:
     return cleaned.strip()
 
 
+def strip_xml_tool_calls(text: str) -> str:
+    """Remove `<tool_call>...</tool_call>` blocks while preserving preceding CoT prose."""
+    if not text:
+        return ""
+    return _TOOL_CALL_RE.sub("", text).strip()
+
+
 def extract_xml_tool_calls(text: str) -> list[dict[str, Any]]:
     """Fallback parser for Hermes/Qwen `<tool_call>{...}</tool_call>` blocks.
 

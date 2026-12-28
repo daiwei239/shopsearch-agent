@@ -61,6 +61,11 @@ def parse_args() -> argparse.Namespace:
         help="Include max_price in single-item no-coupon search_products calls when safe.",
     )
     parser.add_argument(
+        "--clean-cot",
+        action="store_true",
+        help="Emit a compact 2-line Chinese arithmetic scratchpad before the final calc_checkout call.",
+    )
+    parser.add_argument(
         "--allow-non-train",
         action="store_true",
         help="Override anti-leakage check (for testing only).",
@@ -98,6 +103,7 @@ def main() -> None:
             mix_rft_path=args.mix_rft or None,
             backtrack_budget_prob=args.backtrack_budget_prob,
             use_max_price_filter=args.use_max_price_filter,
+            clean_cot=args.clean_cot,
         )
     finally:
         conn.close()
@@ -124,6 +130,10 @@ def main() -> None:
         print(
             f"含超预算回溯纠偏示范: {stats['budget_backtrack_count']} 条 "
             f"({stats['budget_backtrack_rate'] * 100:.1f}%) | 构成: {stats['budget_backtrack_breakdown']}"
+        )
+    if stats.get("clean_cot"):
+        print(
+            f"含 Clean CoT 心算草稿: {stats['clean_cot_count']} / {stats['total_records']} 条"
         )
     if stats["rft_added"]:
         print(f"混入 RFT 模型轨迹: {stats['rft_added']} 条")
