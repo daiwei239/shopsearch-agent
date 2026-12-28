@@ -780,6 +780,141 @@ class TestAgentRunnerAndReport(unittest.TestCase):
         self.assertIn("避坑", user_nudges[0])
         self.assertIn("预算", user_nudges[1])
 
+    def test_runner_batched_rollout_heterogeneous_turns(self) -> None:
+        easy_tasks = [t for t in self.tasks if t.difficulty == "easy"][:3]
+        self.assertEqual(len(easy_tasks), 3)
+        refs = [t.reference_solution for t in easy_tasks]
+
+        class BatchedMockClient:
+            def __init__(self) -> None:
+                self.batch_sizes: list[int] = []
+
+            def chat_batch(
+                self,
+                batch_messages: list[list[dict]],
+                tools: list[dict] | None = None,
+                temperature: float | None = None,
+                max_tokens: int | None = None,
+            ) -> list[LLMResponse]:
+                self.batch_sizes.append(len(batch_messages))
+                out: list[LLMResponse] = []
+                for msgs in batch_messages:
+                    user_text = msgs[1]["content"]
+                    # Job 0: finishes in 2 turns (tool call -> final JSON)
+                    if easy_tasks[0].query in user_text:
+                        r0 = refs[0]
+                        if len(msgs) == 2:
+                            out.append(
+                                LLMResponse(
+                                    content="",
+                                    tool_calls=[_tc("j0_d", "get_product_detail", {"product_id": r0["recommended_product_ids"][0]})],
+                                    total_tokens=40,
+                                )
+                            )
+                        else:
+                            out.append(
+                                LLMResponse(
+                                    content=json.dumps(
+                                        {
+                                            "recommended_product_ids": r0["recommended_product_ids"],
+                                            "applied_coupon_ids": r0["applied_coupon_ids"],
+                                            "cited_note_ids": [],
+                                            "reported_final_price": r0["reported_final_price"],
+                                            "rationale": "job0 done",
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    total_tokens=40,
+                                )
+                            )
+                    # Job 1: finishes in 3 turns (detail -> checkout -> final JSON)
+                    elif easy_tasks[1].query in user_text:
+                        r1 = refs[1]
+                        if len(msgs) == 2:
+                            out.append(
+                                LLMResponse(
+                                    content="",
+                                    tool_calls=[_tc("j1_d", "get_product_detail", {"product_id": r1["recommended_product_ids"][0]})],
+                                    total_tokens=40,
+                                )
+                            )
+                        elif len(msgs) == 4:
+                            out.append(
+                                LLMResponse(
+                                    content="",
+                                    tool_calls=[_tc("j1_c", "calc_checkout", {"product_ids": r1["recommended_product_ids"], "coupon_ids": r1["applied_coupon_ids"]})],
+                                    total_tokens=40,
+                                )
+                            )
+                        else:
+                            out.append(
+                                LLMResponse(
+                                    content=json.dumps(
+                                        {
+                                            "recommended_product_ids": r1["recommended_product_ids"],
+                                            "applied_coupon_ids": r1["applied_coupon_ids"],
+                                            "cited_note_ids": [],
+                                            "reported_final_price": r1["reported_final_price"],
+                                            "rationale": "job1 done",
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    total_tokens=40,
+                                )
+                            )
+                    # Job 2: keeps calling tools until max_turns nudge (tools=None)
+                    else:
+                        r2 = refs[2]
+                        if tools is not None:
+                            out.append(
+                                LLMResponse(
+                                    content="",
+                                    tool_calls=[_tc(f"j2_{len(msgs)}", "get_product_detail", {"product_id": r2["recommended_product_ids"][0]})],
+                                    total_tokens=40,
+                                )
+                            )
+                        else:
+                            out.append(
+                                LLMResponse(
+                                    content=json.dumps(
+                                        {
+                                            "recommended_product_ids": r2["recommended_product_ids"],
+                                            "applied_coupon_ids": r2["applied_coupon_ids"],
+                                            "cited_note_ids": [],
+                                            "reported_final_price": r2["reported_final_price"],
+                                            "rationale": "job2 nudge",
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    total_tokens=40,
+                                )
+                            )
+                return out
+
+            def chat(self, *args, **kwargs) -> LLMResponse:
+                raise AssertionError("run_episodes_batch should prefer chat_batch over chat")
+
+        client = BatchedMockClient()
+        runner = AgentRunner(
+            client=client,
+            model_name="mock-batched",
+            prompt_version="v1",
+            policy_name="v3_grpo",
+            max_turns=3,
+        )
+        jobs = [(easy_tasks[0], 0), (easy_tasks[1], 1), (easy_tasks[2], 2)]
+        trajs = runner.run_episodes_batch(self.conn, jobs)
+
+        self.assertEqual(len(trajs), 3)
+        self.assertEqual(client.batch_sizes, [3, 3, 2, 1])
+        self.assertEqual([t.task_id for t in trajs], [t.task_id for t in easy_tasks])
+        self.assertEqual([t.trial_idx for t in trajs], [0, 1, 2])
+        self.assertEqual(trajs[0].metrics["terminated_reason"], "final_answer")
+        self.assertEqual(trajs[1].metrics["terminated_reason"], "final_answer")
+        self.assertEqual(trajs[2].metrics["terminated_reason"], "max_turns")
+        for idx, tr in enumerate(trajs):
+            self.assertTrue(tr.verification["passed"], f"Job {idx} failed: {tr.verification['violations']}")
+
 
 if __name__ == "__main__":
     unittest.main()

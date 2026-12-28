@@ -25,6 +25,7 @@ from shopsearch_agent.train.grpo_core import (
     select_curriculum_tasks,
 )
 from shopsearch_agent.train.masking import (
+    _to_id_list,
     assert_no_double_encoded_tool_args,
     normalize_messages_for_hf_template,
     tokenize_chat_with_assistant_mask,
@@ -59,6 +60,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-every", type=int, default=10, help="Save LoRA checkpoint every N steps.")
     parser.add_argument("--prompt-version", choices=["v0", "v1"], default="v1", help="Prompt version.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument(
+        "--rollout-batch-size",
+        type=int,
+        default=0,
+        help="Parallel trajectories per GPU generate batch (0=auto: 16 on >=35GB A100, 8 on >=20GB L4, 2 on T4).",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Enable gradient checkpointing during backward ('auto' disables it on >=35GB A100 for faster updates).",
+    )
     parser.add_argument(
         "--load-in-4bit",
         choices=["auto", "true", "false"],
@@ -121,9 +134,25 @@ def main() -> None:
     else:
         use_4bit = args.load_in_4bit == "true"
 
+    if args.rollout_batch_size <= 0:
+        if vram_gb >= 35.0:
+            rollout_batch_size = 16
+        elif vram_gb >= 20.0:
+            rollout_batch_size = 8
+        else:
+            rollout_batch_size = 2
+    else:
+        rollout_batch_size = max(1, int(args.rollout_batch_size))
+
+    if args.gradient_checkpointing == "auto":
+        use_grad_ckpt = not (not use_4bit and vram_gb >= 35.0)
+    else:
+        use_grad_ckpt = args.gradient_checkpointing == "true"
+
     print(
         f"=== Loading model={args.base_model} | init_lora={args.init_lora or 'None'} | "
-        f"dtype={compute_dtype} | load_in_4bit={use_4bit} | vram={vram_gb:.1f}GB ==="
+        f"dtype={compute_dtype} | load_in_4bit={use_4bit} | vram={vram_gb:.1f}GB | "
+        f"rollout_bs={rollout_batch_size} | grad_ckpt={use_grad_ckpt} ==="
     )
     tokenizer = AutoTokenizer.from_pretrained(
         args.init_lora if args.init_lora else args.base_model,
@@ -200,7 +229,90 @@ def main() -> None:
         optim_name = "AdamW"
 
     class LocalHFChatClient:
-        """In-process ChatClient wrapping HF `model.generate` for online GRPO rollouts."""
+        """In-process batched ChatClient wrapping HF `model.generate` for online GRPO rollouts."""
+
+        def chat_batch(
+            self,
+            batch_messages: list[list[dict[str, Any]]],
+            tools: list[dict[str, Any]] | None = None,
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+        ) -> list[LLMResponse]:
+            if not batch_messages:
+                return []
+            temp = args.temperature if temperature is None else float(temperature)
+            max_new = int(max_tokens or args.max_new_tokens)
+            pad_id = int(tokenizer.pad_token_id)
+            results: list[LLMResponse] = []
+
+            for start in range(0, len(batch_messages), rollout_batch_size):
+                chunk = batch_messages[start : start + rollout_batch_size]
+                t0 = time.perf_counter()
+
+                id_seqs: list[list[int]] = []
+                for msgs in chunk:
+                    kwargs: dict[str, Any] = {
+                        "tokenize": True,
+                        "add_generation_prompt": True,
+                    }
+                    if tools:
+                        kwargs["tools"] = tools
+                    encoded = tokenizer.apply_chat_template(
+                        normalize_messages_for_hf_template(msgs), **kwargs
+                    )
+                    id_seqs.append(_to_id_list(encoded))
+
+                max_prompt_len = max(len(seq) for seq in id_seqs)
+                padded_ids: list[list[int]] = []
+                attn_masks: list[list[int]] = []
+                prompt_lens: list[int] = []
+                for seq in id_seqs:
+                    pad_len = max_prompt_len - len(seq)
+                    padded_ids.append([pad_id] * pad_len + seq)
+                    attn_masks.append([0] * pad_len + [1] * len(seq))
+                    prompt_lens.append(len(seq))
+
+                input_ids = torch.tensor(padded_ids, dtype=torch.long, device=device)
+                attention_mask = torch.tensor(attn_masks, dtype=torch.long, device=device)
+
+                gen_kwargs: dict[str, Any] = {
+                    "attention_mask": attention_mask,
+                    "max_new_tokens": max_new,
+                    "pad_token_id": pad_id,
+                    "eos_token_id": tokenizer.eos_token_id,
+                    "do_sample": temp > 0.0,
+                }
+                if temp > 0.0:
+                    gen_kwargs["temperature"] = temp
+                    gen_kwargs["top_p"] = 0.95
+
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=(device.type == "cuda")):
+                        out_ids = model.generate(input_ids=input_ids, **gen_kwargs)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                per_item_latency = round(elapsed_ms / max(1, len(chunk)), 2)
+
+                gen_matrix = out_ids[:, max_prompt_len:]
+                for row_idx in range(len(chunk)):
+                    gen_ids = gen_matrix[row_idx].tolist()
+                    while gen_ids and gen_ids[-1] == pad_id:
+                        gen_ids.pop()
+                    comp_len = len(gen_ids)
+                    text = tokenizer.decode(gen_ids, skip_special_tokens=True)
+                    tool_calls = extract_xml_tool_calls(text) if tools else []
+                    # Keep content empty when tool_calls extracted so apply_chat_template won't duplicate XML
+                    clean_content = "" if tool_calls else text
+                    results.append(
+                        LLMResponse(
+                            content=clean_content,
+                            tool_calls=tool_calls,
+                            prompt_tokens=prompt_lens[row_idx],
+                            completion_tokens=comp_len,
+                            total_tokens=prompt_lens[row_idx] + comp_len,
+                            latency_ms=per_item_latency,
+                        )
+                    )
+            return results
 
         def chat(
             self,
@@ -209,53 +321,12 @@ def main() -> None:
             temperature: float | None = None,
             max_tokens: int | None = None,
         ) -> LLMResponse:
-            t0 = time.perf_counter()
-            kwargs: dict[str, Any] = {
-                "tokenize": True,
-                "add_generation_prompt": True,
-                "return_tensors": "pt",
-            }
-            if tools:
-                kwargs["tools"] = tools
-            encoded = tokenizer.apply_chat_template(
-                normalize_messages_for_hf_template(messages), **kwargs
-            )
-            if isinstance(encoded, dict) or hasattr(encoded, "keys"):
-                input_ids = encoded["input_ids"].to(device)
-            else:
-                input_ids = encoded.to(device)
-
-            prompt_len = int(input_ids.shape[1])
-            temp = args.temperature if temperature is None else float(temperature)
-            gen_kwargs: dict[str, Any] = {
-                "attention_mask": torch.ones_like(input_ids),
-                "max_new_tokens": int(max_tokens or args.max_new_tokens),
-                "pad_token_id": tokenizer.pad_token_id,
-                "eos_token_id": tokenizer.eos_token_id,
-                "do_sample": temp > 0.0,
-            }
-            if temp > 0.0:
-                gen_kwargs["temperature"] = temp
-                gen_kwargs["top_p"] = 0.95
-
-            with torch.no_grad():
-                with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=(device.type == "cuda")):
-                    out_ids = model.generate(input_ids=input_ids, **gen_kwargs)
-            gen_ids = out_ids[0, prompt_len:]
-            text = tokenizer.decode(gen_ids, skip_special_tokens=True)
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-            tool_calls = extract_xml_tool_calls(text) if tools else []
-            # Keep content empty when tool_calls extracted so apply_chat_template won't duplicate XML
-            clean_content = "" if tool_calls else text
-            return LLMResponse(
-                content=clean_content,
-                tool_calls=tool_calls,
-                prompt_tokens=prompt_len,
-                completion_tokens=int(gen_ids.shape[0]),
-                total_tokens=prompt_len + int(gen_ids.shape[0]),
-                latency_ms=latency_ms,
-            )
+            return self.chat_batch(
+                [messages],
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )[0]
 
     def _seq_token_logps(encoded_item: dict[str, list[int]]) -> torch.Tensor:
         """Compute 1D logprobs ONLY on active assistant tokens (cuts 6K logits VRAM by ~90%)."""
@@ -329,11 +400,19 @@ def main() -> None:
             active_groups = 0
             skipped_zero_var = 0
 
-            for task in batch_tasks:
-                group_trajs = []
+            rollout_jobs = [
+                (task, g)
+                for task in batch_tasks
+                for g in range(args.group_size)
+            ]
+            flat_trajs = runner.run_episodes_batch(conn, rollout_jobs)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+            for t_idx in range(len(batch_tasks)):
+                group_trajs = flat_trajs[t_idx * args.group_size : (t_idx + 1) * args.group_size]
                 group_rewards: list[float] = []
-                for g in range(args.group_size):
-                    traj = runner.run_episode(conn, task, trial_idx=g)
+                for traj in group_trajs:
                     if not checked_template and any(
                         isinstance(m, dict) and m.get("tool_calls") for m in traj.messages
                     ):
@@ -344,7 +423,6 @@ def main() -> None:
                         checked_template = True
                     r = float(traj.verification.get("reward", 0.0))
                     p = bool(traj.verification.get("passed", False))
-                    group_trajs.append(traj)
                     group_rewards.append(r)
                     all_rewards.append(r)
                     all_passed.append(p)
@@ -386,9 +464,10 @@ def main() -> None:
                                 ref_lp = _seq_token_logps(item["enc"])
                                 item["ref_lp"] = ref_lp.detach()
 
-                # 3. Policy update phase (train mode + gradient checkpointing ON)
+                # 3. Policy update phase (train mode; gradient checkpointing skipped on A100 >=35GB)
                 model.config.use_cache = False
-                model.gradient_checkpointing_enable()
+                if use_grad_ckpt:
+                    model.gradient_checkpointing_enable()
                 model.train()
 
                 valid_items = [it for it in active_items if it["old_lp"].numel() > 0]
@@ -421,7 +500,8 @@ def main() -> None:
                         scaler.step(optimizer)
                         scaler.update()
 
-                model.gradient_checkpointing_disable()
+                if use_grad_ckpt:
+                    model.gradient_checkpointing_disable()
                 step_loss = sum(loss_vals) / max(1, len(loss_vals))
                 step_kl = sum(kl_vals) / max(1, len(kl_vals))
 
