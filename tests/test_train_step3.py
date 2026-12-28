@@ -96,6 +96,42 @@ class TestTrainStep3(unittest.TestCase):
             self.assertIn("recommended_product_ids", final_obj)
             self.assertIn("reported_final_price", final_obj)
 
+    def test_expert_sft_budget_backtracking_and_max_price_filter(self) -> None:
+        train_recs, val_recs, stats = build_sft_dataset(
+            self.conn,
+            self.train_tasks,
+            seed=42,
+            val_ratio=0.10,
+            prompt_version="v1",
+            backtrack_budget_prob=1.0,
+            use_max_price_filter=True,
+        )
+        self.assertEqual(stats["pass_rate"], 1.0, f"Skipped: {stats['skipped_task_ids']}")
+        self.assertGreater(stats["budget_backtrack_count"], 0)
+        task_map = {t.task_id: t for t in self.train_tasks}
+
+        found_backtrack_pair = False
+        for rec in train_recs + val_recs:
+            if not rec.get("budget_backtrack_kind"):
+                continue
+            budget = task_map[rec["task_id"]].constraints.max_budget
+            checkouts = [
+                json.loads(m["content"])
+                for m in rec["messages"]
+                if m.get("role") == "tool" and m.get("name") == "calc_checkout"
+            ]
+            if (
+                len(checkouts) >= 2
+                and float(checkouts[0]["final_price"]) > budget + 1e-6
+                and float(checkouts[-1]["final_price"]) <= budget + 1e-6
+            ):
+                found_backtrack_pair = True
+                break
+        self.assertTrue(
+            found_backtrack_pair,
+            "Expected at least one trajectory with over-budget first calc_checkout and compliant final calc_checkout",
+        )
+
     def test_assistant_token_masking_masks_observations_only(self) -> None:
         tok = FakeTokenizer()
         messages = [

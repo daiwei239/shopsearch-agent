@@ -59,6 +59,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mu", type=int, default=1, help="Inner PPO update epochs per rollout batch.")
     parser.add_argument("--save-every", type=int, default=10, help="Save LoRA checkpoint every N steps.")
     parser.add_argument("--prompt-version", choices=["v0", "v1"], default="v1", help="Prompt version.")
+    parser.add_argument(
+        "--curriculum-weights",
+        default="",
+        help="Optional difficulty sampling weights e.g. 'easy:0.20,medium:0.40,hard:0.40'.",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
         "--rollout-batch-size",
@@ -375,17 +380,32 @@ def main() -> None:
     conn = init_db(db_path)
     rng = random.Random(args.seed)
 
+    curriculum_weights: dict[str, float] | None = None
+    if args.curriculum_weights.strip():
+        parsed_w: dict[str, float] = {}
+        for part in args.curriculum_weights.split(","):
+            part = part.strip()
+            if not part or ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            parsed_w[k.strip()] = float(v.strip())
+        if parsed_w:
+            curriculum_weights = parsed_w
+
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not use_bf16))
     print(
         f"=== Starting Online GRPO: steps={args.steps} batch={args.batch_size} "
-        f"G={args.group_size} optim={optim_name} 4bit={use_4bit} kl_beta={args.kl_beta} lr={args.lr} ==="
+        f"G={args.group_size} optim={optim_name} 4bit={use_4bit} kl_beta={args.kl_beta} "
+        f"lr={args.lr} curriculum={curriculum_weights or 'default'} ==="
     )
     t_start = time.time()
     checked_template = False
 
     try:
         for step in range(1, args.steps + 1):
-            batch_tasks = select_curriculum_tasks(tasks, args.batch_size, rng)
+            batch_tasks = select_curriculum_tasks(
+                tasks, args.batch_size, rng, weights=curriculum_weights
+            )
 
             # 1. Rollout phase (eval mode + KV cache ON)
             model.eval()

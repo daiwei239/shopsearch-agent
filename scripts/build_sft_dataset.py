@@ -50,6 +50,17 @@ def parse_args() -> argparse.Namespace:
         help="Optional path to filtered RFT trajectories JSONL to mix in.",
     )
     parser.add_argument(
+        "--backtrack-budget-prob",
+        type=float,
+        default=0.0,
+        help="Probability of injecting an over-budget checkout -> backtrack/swap or coupon fix demo.",
+    )
+    parser.add_argument(
+        "--use-max-price-filter",
+        action="store_true",
+        help="Include max_price in single-item no-coupon search_products calls when safe.",
+    )
+    parser.add_argument(
         "--allow-non-train",
         action="store_true",
         help="Override anti-leakage check (for testing only).",
@@ -85,6 +96,8 @@ def main() -> None:
             max_tool_output_chars=args.max_tool_output_chars,
             allow_non_train=args.allow_non_train,
             mix_rft_path=args.mix_rft or None,
+            backtrack_budget_prob=args.backtrack_budget_prob,
+            use_max_price_filter=args.use_max_price_filter,
         )
     finally:
         conn.close()
@@ -107,6 +120,11 @@ def main() -> None:
         f"平均 Reward: {stats['avg_reward']:.4f} | 平均工具调用: {stats['avg_tool_calls']:.2f} | "
         f"含避坑淘汰示范: {stats['pitfall_rejection_count']} 条 ({stats['pitfall_rejection_rate'] * 100:.1f}%)"
     )
+    if stats.get("budget_backtrack_count"):
+        print(
+            f"含超预算回溯纠偏示范: {stats['budget_backtrack_count']} 条 "
+            f"({stats['budget_backtrack_rate'] * 100:.1f}%) | 构成: {stats['budget_backtrack_breakdown']}"
+        )
     if stats["rft_added"]:
         print(f"混入 RFT 模型轨迹: {stats['rft_added']} 条")
     if stats["skipped_task_ids"]:

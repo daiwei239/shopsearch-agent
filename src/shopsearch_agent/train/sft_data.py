@@ -13,7 +13,7 @@ from shopsearch_agent.agent.prompts import build_user_message, get_system_prompt
 from shopsearch_agent.agent.runner import _truncate_tool_payload
 from shopsearch_agent.eval.tasks import AgentRecommendation, ShoppingTask
 from shopsearch_agent.eval.verifier import verify_recommendation
-from shopsearch_agent.sandbox.tools import SandboxToolkit
+from shopsearch_agent.sandbox.tools import SandboxToolkit, evaluate_checkout
 
 
 def _make_tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -80,6 +80,58 @@ def _execute_turn(
     return results
 
 
+def _find_over_budget_trial_pids(
+    conn: sqlite3.Connection,
+    seen_candidates: list[str],
+    ref_pids: list[str],
+    ref_cids: list[str],
+    max_budget: float,
+) -> list[str] | None:
+    """Find a realistic pricier same-category swap among seen candidates that exceeds max_budget."""
+    ref_set = set(ref_pids)
+    ref_cats: dict[str, str] = {}
+    for pid in ref_pids:
+        row = conn.execute(
+            "SELECT category FROM products WHERE product_id = ?;", (pid,)
+        ).fetchone()
+        if row is not None:
+            ref_cats[pid] = str(row["category"])
+
+    for cand_pid in seen_candidates:
+        if cand_pid in ref_set:
+            continue
+        crow = conn.execute(
+            "SELECT category, stock, is_pitfall FROM products WHERE product_id = ?;",
+            (cand_pid,),
+        ).fetchone()
+        if crow is None or int(crow["stock"]) <= 0 or int(crow["is_pitfall"]) == 1:
+            continue
+        cand_cat = str(crow["category"])
+        for idx, rpid in enumerate(ref_pids):
+            if ref_cats.get(rpid) != cand_cat:
+                continue
+            trial_pids = list(ref_pids)
+            trial_pids[idx] = cand_pid
+            chk = evaluate_checkout(conn, trial_pids, ref_cids)
+            if float(chk["final_price"]) > max_budget + 1e-6:
+                return trial_pids
+    return None
+
+
+def _all_ref_within_unit_price(
+    conn: sqlite3.Connection,
+    ref_pids: list[str],
+    max_budget: float,
+) -> bool:
+    for pid in ref_pids:
+        row = conn.execute(
+            "SELECT price FROM products WHERE product_id = ?;", (pid,)
+        ).fetchone()
+        if row is None or float(row["price"]) > max_budget + 1e-6:
+            return False
+    return True
+
+
 def generate_expert_trajectory(
     conn: sqlite3.Connection,
     task: ShoppingTask,
@@ -87,6 +139,8 @@ def generate_expert_trajectory(
     prompt_version: str = "v1",
     max_tool_output_chars: int = 2000,
     max_efficient_calls: int = 8,
+    backtrack_budget_prob: float = 0.0,
+    use_max_price_filter: bool = False,
 ) -> dict[str, Any] | None:
     """Generate a verified multi-hop expert SFT trajectory record for one task.
 
@@ -131,6 +185,13 @@ def generate_expert_trajectory(
                 args["required_tags"] = list(c.required_tags)
             if c.min_rating > 0:
                 args["min_rating"] = c.min_rating
+            if (
+                use_max_price_filter
+                and c.max_items == 1
+                and not ref_cids
+                and _all_ref_within_unit_price(conn, ref_pids, c.max_budget)
+            ):
+                args["max_price"] = c.max_budget
             search_calls.append(("search_products", args))
     else:
         search_calls.append(
@@ -202,8 +263,45 @@ def generate_expert_trajectory(
             if picked and picked not in cited_nids:
                 cited_nids.append(picked)
 
-    # Step 4: Coupons (only when needed) & deterministic checkout verification
-    if ref_cids:
+    # Step 4: Coupons & deterministic checkout verification (with optional budget backtracking!)
+    backtrack_kind = ""
+    backtrack_note = ""
+    listed_coupons = False
+    want_backtrack = (
+        backtrack_budget_prob > 0.0
+        and rng.random() < backtrack_budget_prob
+        and len(toolkit.call_log) + 2 <= max_efficient_calls + 1
+    )
+
+    # Path B: try checkout WITHOUT coupon first -> exceeds budget -> fetch coupons -> re-checkout
+    if want_backtrack and ref_cids:
+        no_coupon_chk = evaluate_checkout(conn, ref_pids, [])
+        if float(no_coupon_chk["final_price"]) > c.max_budget + 1e-6:
+            turn_idx += 1
+            trial_res = _execute_turn(
+                toolkit,
+                messages,
+                [("calc_checkout", {"product_ids": ref_pids, "coupon_ids": []})],
+                turn_idx,
+                max_tool_output_chars,
+            )[0]
+            trial_price = float(trial_res["final_price"])
+            turn_idx += 1
+            cat_arg = c.categories[0] if len(c.categories) == 1 else ""
+            _execute_turn(
+                toolkit,
+                messages,
+                [("list_coupons", {"category": cat_arg})],
+                turn_idx,
+                max_tool_output_chars,
+            )
+            listed_coupons = True
+            backtrack_kind = "coupon_backtrack"
+            backtrack_note = (
+                f"首次未用券结算 ¥{trial_price:.2f} 超出预算 ¥{c.max_budget:.2f}，已查找并叠加优惠券回溯重算"
+            )
+
+    if ref_cids and not listed_coupons:
         turn_idx += 1
         cat_arg = c.categories[0] if len(c.categories) == 1 else ""
         _execute_turn(
@@ -213,6 +311,27 @@ def generate_expert_trajectory(
             turn_idx,
             max_tool_output_chars,
         )
+        listed_coupons = True
+
+    # Path A: try a pricier same-category candidate first -> exceeds budget -> swap to ref_pids
+    if want_backtrack and not backtrack_kind and len(toolkit.call_log) + 2 <= max_efficient_calls + 1:
+        trial_pids = _find_over_budget_trial_pids(
+            conn, seen_candidates, ref_pids, ref_cids, c.max_budget
+        )
+        if trial_pids is not None:
+            turn_idx += 1
+            trial_res = _execute_turn(
+                toolkit,
+                messages,
+                [("calc_checkout", {"product_ids": trial_pids, "coupon_ids": ref_cids})],
+                turn_idx,
+                max_tool_output_chars,
+            )[0]
+            trial_price = float(trial_res["final_price"])
+            backtrack_kind = "swap_backtrack"
+            backtrack_note = (
+                f"初选 {trial_pids} 结算 ¥{trial_price:.2f} 超出预算 ¥{c.max_budget:.2f}，已回溯替换为更划算的 {ref_pids}"
+            )
 
     turn_idx += 1
     checkout_res = _execute_turn(
@@ -232,6 +351,8 @@ def generate_expert_trajectory(
         rationale_parts.append(f"社区笔记显示 {rejected_decoy_pid} 存在避坑差评，已淘汰")
     elif need_notes:
         rationale_parts.append("已核查社区口碑无避坑记录")
+    if backtrack_note:
+        rationale_parts.append(backtrack_note)
     if ref_cids:
         rationale_parts.append(f"已叠加优惠券 {ref_cids}")
     rationale_parts.append(f"calc_checkout 实付 ¥{final_price:.2f} 符合预算")
@@ -274,6 +395,7 @@ def generate_expert_trajectory(
         "reward": float(vres.reward),
         "num_tool_calls": len(toolkit.call_log),
         "rejected_pitfall_decoy": rejected_decoy_pid is not None,
+        "budget_backtrack_kind": backtrack_kind,
         "messages": messages,
     }
 
@@ -318,6 +440,8 @@ def build_sft_dataset(
     max_tool_output_chars: int = 2000,
     allow_non_train: bool = False,
     mix_rft_path: str | Path | None = None,
+    backtrack_budget_prob: float = 0.0,
+    use_max_price_filter: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build stratified train/val SFT records strictly from training tasks."""
     if not allow_non_train:
@@ -340,6 +464,8 @@ def build_sft_dataset(
             rng=rng,
             prompt_version=prompt_version,
             max_tool_output_chars=max_tool_output_chars,
+            backtrack_budget_prob=backtrack_budget_prob,
+            use_max_price_filter=use_max_price_filter,
         )
         if rec is None:
             skipped_ids.append(task.task_id)
@@ -394,6 +520,15 @@ def build_sft_dataset(
         "pitfall_rejection_rate": round(
             sum(1 for r in records if r.get("rejected_pitfall_decoy")) / max(1, total), 4
         ),
+        "budget_backtrack_count": sum(1 for r in records if r.get("budget_backtrack_kind")),
+        "budget_backtrack_rate": round(
+            sum(1 for r in records if r.get("budget_backtrack_kind")) / max(1, total), 4
+        ),
+        "budget_backtrack_breakdown": dict(
+            Counter(r["budget_backtrack_kind"] for r in records if r.get("budget_backtrack_kind"))
+        ),
+        "backtrack_budget_prob": backtrack_budget_prob,
+        "use_max_price_filter": use_max_price_filter,
         "by_difficulty_total": dict(Counter(r["difficulty"] for r in records)),
         "by_difficulty_train": dict(Counter(r["difficulty"] for r in train_records)),
         "by_difficulty_val": dict(Counter(r["difficulty"] for r in val_records)),
