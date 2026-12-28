@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
         "--gradient-checkpointing",
         choices=["auto", "true", "false"],
         default="auto",
-        help="Enable gradient checkpointing during backward ('auto' disables it on >=35GB A100 for faster updates).",
+        help="Enable gradient checkpointing during backward ('auto' disables it on >=65GB GPUs like A100-80GB/H100 and keeps it enabled on <=40GB GPUs to avoid 6K-token backward OOM).",
     )
     parser.add_argument(
         "--load-in-4bit",
@@ -145,7 +145,7 @@ def main() -> None:
         rollout_batch_size = max(1, int(args.rollout_batch_size))
 
     if args.gradient_checkpointing == "auto":
-        use_grad_ckpt = not (not use_4bit and vram_gb >= 35.0)
+        use_grad_ckpt = not (not use_4bit and vram_gb >= 65.0)
     else:
         use_grad_ckpt = args.gradient_checkpointing == "true"
 
