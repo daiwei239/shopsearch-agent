@@ -66,8 +66,8 @@
 | :--- | :---: | :--- | :--- |
 | **Step 0** RL 底座 + Colab 链路 | 进行中 | 吃透 MDP/POMDP → PG → PPO → GRPO + Observation Masking；打通 Colab Pro + Drive 持久化 | `docs/00_rl_core_for_agents.md`、`notebooks/00_colab_art_smoke_test.ipynb` |
 | **Step 1** 离线沙盒 + Eval-First | **已完成** | 搭建毫秒级 SQLite 电商/笔记双库沙盒、6 工具、320 道保证可解任务与确定性 Verifier | `src/shopsearch_agent/`、`scripts/`、`tests/` |
-| **Step 2** 轻量 Agent Harness + 评测闭环 | **已完成** | 自研零依赖多轮 Harness、可观测护栏、Badcase 报告、多版本消融对比表与 RFT 轨迹导出（待 Colab 实跑拿数） | `src/shopsearch_agent/agent/`、`eval/report.py`、`scripts/run_eval.py`、`scripts/compare_runs.py`、`notebooks/01_colab_v0_baseline_eval.ipynb` |
-| **Step 3** 数据飞轮 + 多轮 GRPO | 待开始 | 基于 `OpenPipe/ART` + Unsloth 在 3 个 Colab Pro 并行跑 SFT/RFT 冷启动 → 多轮在线 GRPO + Reward 消融 | Reward 与 `pass^3` 上升曲线（3B/4B 小模型逼近大模型） |
+| **Step 2** 轻量 Agent Harness + 评测闭环 | **已完成（已实测）** | 自研零依赖多轮 Harness、可观测护栏、Badcase 报告、多版本消融对比表与 RFT 轨迹导出 | `src/shopsearch_agent/agent/`、`eval/report.py`、`scripts/run_eval.py`、`scripts/compare_runs.py`、`notebooks/01_colab_v0_baseline_eval.ipynb` |
+| **Step 3** 数据飞轮 + 多轮 GRPO | 进行中（`v2_sft` 已达 `48.8%`/`50.0%`） | SFT 冷启动已完成并突破 `v0`（`+17.6pp`）；下一步跑多轮在线 GRPO 攻克 `OVER_BUDGET` 与 `hard` 回溯纠偏 | `notebooks/02_colab_v2_sft_coldstart.ipynb`（已完成）、`notebooks/03_colab_v3_grpo_rl.ipynb`（待跑） |
 | **Step 4** Bandit 动态路由 | 待开始 | Contextual Bandit 按复杂度动态分发「规则/小模型」vs「GRPO Agent/强模型」 | 效果-成本-延迟帕累托前沿图与总结报告 |
 
 ---
@@ -100,6 +100,7 @@ python scripts/compare_runs.py --help
 | `v0_baseline` | Base ReAct / FC Baseline (`--prompt-version v0`) | `Qwen2.5-3B-Instruct` | 31.2% | — | 0.3361 | 4.53 | 9816.5 | `PICKED_PITFALL_ITEM` (37) |
 | `v1_prompt` | 多步核查 Prompt (`--prompt-version v1`) | `Qwen2.5-3B-Instruct` | 20.0% | — | 0.2580 | 4.83 | 10006.5 | `PICKED_PITFALL_ITEM` (27) |
 | `v1_harness` | + 可观测提交前护栏 (`--prompt-version v1 --guardrails`) | `Qwen2.5-3B-Instruct` | 27.5% | — | 0.3320 | 7.08 | 23589.7 | `EXCESSIVE_TOOL_CALLS` (26) |
-| `v2_sft` | 多跳专家轨迹 LoRA SFT 冷启动（待修复重跑） | `Qwen2.5-3B-Instruct` | — | — | — | — | — | — |
+| `v2_sft` | 多跳专家轨迹 LoRA SFT 冷启动（`100%` 解析，`PICKED_PITFALL_ITEM: 37→4`） | `Qwen2.5-3B-Instruct` | **48.8%** | — | **0.7254** | 5.50 | 16538.8 | `OVER_BUDGET` (30) |
+| `v2_sft_harness` | `v2_sft` + 可观测提交前护栏（`PICKED_PITFALL_ITEM: 0`） | `Qwen2.5-3B-Instruct` | **50.0%** | — | 0.7188 | 6.42 | 25593.8 | `TOOL_ERROR` (32) |
 | `v3_grpo` | 多轮在线 GRPO（RLVR + 步数惩罚） | `Qwen2.5-3B-Instruct` | — | — | — | — | — | — |
 | `v4` | + Contextual Bandit 动态路由 | 混合路由 | — | — | — | — | — | — |

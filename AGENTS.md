@@ -44,15 +44,15 @@
   - `notebooks/01_colab_v0_baseline_eval.ipynb`（Colab Pro 一键拉仓库 + 启动 `Qwen2.5-3B-Instruct` / `Qwen3-4B` vLLM + 冒烟 / `v0` / `v1_prompt` `pass^3` / `v1_harness` 护栏消融 + 对比表渲染）
   - `tests/test_agent_runner_and_report.py`（离线 Mock 单元测试：解析、多跳、XML 兜底、`max_turns`、护栏自修复与重试上限、JSON 安全截断、报告与 `compare_runs.py`）
   - **已实测 16K 指标（80 题 `eval.jsonl`，`Qwen2.5-3B-Instruct`）**：`v0_baseline` **`pass^1 = 31.2%`**（Reward `0.3361`，`9816.5` tok） / `v1_prompt` `20.0%`（Reward `0.2580`，解析率跌至 `71.2%`） / `v1_harness` `27.5%`（Reward `0.3320`，`23589.7` tok，护栏干预 `1.73`）。
-- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**首次 `v2_sft` 试跑定位并修复了 Qwen2.5 `chat_template` 双重 JSON 序列化 Bug，全量单测 `23/23` 通过，待 Colab 清理旧目录后重跑**
+- **Step 3（`v2_sft` 多跳冷启动 + `v3_grpo` 多轮在线 GRPO + 云端结果回传）**：**`v2_sft` 已修复并完成 16K 正式实测（`48.8%` / `50.0%`），下一步运行 `v3_grpo` 在线强化学习**
   - `src/shopsearch_agent/train/`：`sft_data.py`（严格仅用 `train.jsonl` 生成 100% Verifier 校验、含避坑淘汰示范的多跳专家轨迹 + 防泄露校验）、`masking.py`（Assistant-only Observation Token Masking + **`normalize_messages_for_hf_template()` 与 `assert_no_double_encoded_tool_args()` 防双重转义**）、`grpo_core.py`（纯 Python GRPO 组内相对优势、Schulman k3 KL 目标、课程采样与指标日志）
   - `scripts/`：`build_sft_dataset.py`、`train_sft.py`（BF16 LoRA SFT，懒加载 GPU 依赖 + 训练前模板断言与首条 `<tool_call>` 预览）、`train_grpo.py`（进程内 `LocalHFChatClient` 已同步参数归一化 + 冻结 `ref` LoRA 副本零额外底座显存 + 在线多轮 GRPO）、`publish_results.py`（仅回传轻量 `summary.json`/`report.md`/`grpo_metrics.jsonl` 回仓库 `results/` 并可选 `git push`）
-  - `notebooks/02_colab_v2_sft_coldstart.ipynb` & `notebooks/03_colab_v3_grpo_rl.ipynb`（所有代码 cell 首行均含中文 `# [Step X]` 标题注释）
-  - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、**HF 模板防双重转义回归测试**、GRPO 数学与轻量同步白名单）
-  - **首次试跑记录（详见 `docs/02_experiment_and_debug_log.md`）**：L4 BF16 LoRA 实测 Observation Masking 后仅 **`8.5%`** assistant tokens（`77,488 / 913,498`）参与梯度，`val_loss` 降至 `0.0158`；但因 OpenAI 字符串 `arguments` 触发 Qwen2.5 `| tojson` 双重转义导致 `TOOL_ERROR (80/80)`、`pass^1 = 0.0%`，现已彻底修复并补充回归单测。
+  - `notebooks/02_colab_v2_sft_coldstart.ipynb`（已完成，提交 `1d66984`）& `notebooks/03_colab_v3_grpo_rl.ipynb`（待运行；所有代码 cell 首行均含中文 `# [Step X]` 标题注释）
+  - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、**HF 模板防双重转义回归测试**、GRPO 数学与轻量同步白名单，全量 **23/23 通过**）
+  - **已实测 `v2_sft` 指标（详见 `docs/02_experiment_and_debug_log.md`）**：L4 BF16 LoRA 实测 Observation Masking 仅 **`8.2%`** assistant tokens（`74,867 / 910,877`）参与梯度，`val_loss=0.0166`（耗时 `36.5 min`）；80 题 `eval.jsonl` 上 **`v2_sft` 达 `pass^1 = 48.8%`**（Reward **`0.7254`**、解析率 **`100.0%`**、`5.50` 调用、`16538.8` tok、`PICKED_PITFALL_ITEM: 37→4`，主瓶颈 **`OVER_BUDGET (30)`**），**`v2_sft_harness` 达 `pass^1 = 50.0%`**（Reward `0.7188`、`PICKED_PITFALL_ITEM: 0`，副作用 `TOOL_ERROR: 12→32`、`25593.8` tok）。
 - **下一步**：
-  - 将本次修复与实验日志 `git push` 后，在 Colab 停掉旧 vLLM、删除旧 `EVAL_DIR/v2_sft` 与 `v2_sft_harness`，重跑 `02_colab_v2_sft_coldstart.ipynb`（确认 `Template sanity check OK`），产出干净的 `v2_sft` 与 `comparison_v2.md`；
-  - 继续在 Colab Pro 运行 `03_colab_v3_grpo_rl.ipynb`（产出 `v3_grpo`），并用 `publish_results.py` 同步轻量结果回本地仓库；
+  - 提交本次文档更新并 `git push` 后，在 Colab Pro 打开并运行 `notebooks/03_colab_v3_grpo_rl.ipynb`（从 Drive 的 `v2_sft_qwen25_3b` 出发，推荐优先用 A100 或 L4 跑 `30` steps 在线 GRPO），重点观察 `OVER_BUDGET` 与 `hard` 难度提升，以及 `v3_grpo` `pass^3`；
+  - 将 `03_colab_v3_grpo_rl.ipynb` 执行结果（或 `results/` 轻量文件）回传分析；
   - Step 4 实现 Contextual Bandit 动态路由，输出「效果-成本-延迟」帕累托曲线。
 
 ---

@@ -122,3 +122,50 @@ first assistant msg: {
 - **Result & Engineering Takeaway**：
   1. 实测验证了 Observation Token Masking 的必要性（217 条多跳轨迹共 913K tokens，真正属于 `assistant` 输出的仅 **8.5%**）；
   2. 通过端到端渲染断言杜绝了同类协议漂移再次白烧 GPU。
+
+---
+
+## 三、Step 3-A `v2_sft` 修复后正式实测结果（80 题 `eval.jsonl`，16K vLLM）
+
+> 数据来源：Colab 执行提交 `1d66984`（`notebooks/02_colab_v2_sft_coldstart.ipynb`）。
+
+### 1. 训练日志快照（NVIDIA L4, 22.0 GB VRAM）
+
+- **配置**：`Qwen/Qwen2.5-3B-Instruct` | `dtype=torch.bfloat16` | `load_in_4bit=False` | LoRA `r=16, alpha=32`
+- **参数量**：`trainable params: 29,933,568 || all params: 3,115,872,256 || trainable%: 0.9607`
+- **数据构建**：`train.jsonl` 240 题 **100.0%** 通过 Verifier 校验（`train=217` / `val=23`，平均 Reward `0.9983`，平均工具调用 `5.54`，含避坑淘汰示范 `78` 条 / `32.5%`）。
+- **Observation Token Masking 实测统计**：
+  - `kept_train=217`，`total_tokens=910,877`，`assistant_tokens=74,867`（**仅占 `8.2%` 参与梯度**）。
+  - 对比修复前（`913,498 / 77,488`）：两边精确减少了 **`2,621` tokens**，100% 来自去除双重转义 `\"` 与多余外层引号。
+- **Loss 曲线（3 Epochs，总耗时 `2191.0s ≈ 36.5 分钟`）**：
+  - Epoch 1：`train_loss=0.1932`, `val_loss=0.0287`, `lr=1.59e-04`, `elapsed=731.8s`
+  - Epoch 2：`train_loss=0.0206`, `val_loss=0.0186`, `lr=5.46e-05`, `elapsed=1463.1s`
+  - Epoch 3：`train_loss=0.0147`, `val_loss=0.0166`, `lr=0.00e+00`, `elapsed=2191.0s`
+
+### 2. 完整 5 组消融对比表
+
+| 策略 | 模型 | Prompt | `pass^1` | `pass^3` | Avg Reward | 解析率 | 平均工具调用 | 护栏干预 | 平均 Tokens | Top Badcase |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `v0_baseline` | `Qwen/Qwen2.5-3B-Instruct` | `v0` | 31.2% | — | 0.3361 | 91.2% | 4.53 | 0.00 | 9816.5 | `PICKED_PITFALL_ITEM` (37) |
+| `v1_prompt` | `Qwen/Qwen2.5-3B-Instruct` | `v1` | 20.0% | — | 0.2580 | 71.2% | 4.83 | 0.00 | 10006.5 | `PICKED_PITFALL_ITEM` (27) |
+| `v1_harness` | `Qwen/Qwen2.5-3B-Instruct` | `v1` | 27.5% | — | 0.3320 | 85.0% | 7.08 | 1.73 | 23589.7 | `EXCESSIVE_TOOL_CALLS` (26) |
+| **`v2_sft`** | **`v2_sft`** | `v1` | **48.8%** | — | **0.7254** | **100.0%** | **5.50** | 0.00 | **16538.8** | `OVER_BUDGET` (30) |
+| **`v2_sft_harness`** | **`v2_sft`** | `v1` | **50.0%** | — | **0.7188** | 97.5% | 6.42 | 0.94 | 25593.8 | `TOOL_ERROR` (32) |
+
+### 3. 分难度拆解与工具覆盖率
+
+| 难度 | 题量 | `v2_sft` `pass^1` | `v2_sft` Avg Reward | `v2_sft` 平均调用 | `v2_sft_harness` `pass^1` | `v2_sft_harness` Avg Reward | `v2_sft_harness` 平均调用 |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `easy` | 24 | 66.7% | 0.8354 | 3.00 | 66.7% | 0.8104 | 3.42 |
+| `medium` | 28 | 60.7% | 0.7839 | 5.21 | 57.1% | 0.7696 | 5.96 |
+| `hard` | 28 | **21.4%** | **0.5725** | 7.93 | **28.6%** | **0.5893** | 9.46 |
+
+- **`v2_sft` 工具覆盖率**：`search_products` `100.0%`（108 次）、`calc_checkout` `100.0%`（80 次）、`list_coupons` `97.5%`（78 次）、`search_notes` `70.0%`（121 次）、`get_user_profile` `35.0%`（28 次）、`get_product_detail` `31.2%`（25 次）。
+- **`v2_sft` 终止原因**：`final_answer: 80`（**100% 正常完结与解析**），`HALLUCINATED_PRODUCT` / `PRICE_MISMATCH` / `MISSING_CITATIONS` 全部清零。
+
+### 4. 核心结论与下一步动机
+
+1. **修复效果显著**：`v2_sft` 从 `0.0%`（Reward `-0.5994`）跃升至 **`48.8%`（Reward `0.7254`）**，相对 `v0_baseline` 提升 **`+17.6pp`**、Avg Reward 翻倍以上；核心业务指标 **`PICKED_PITFALL_ITEM` 从 `37` 骤降到 `4`**（叠加护栏后降至 **`0`**）。
+2. **SFT 模仿学习天花板（`OVER_BUDGET` 占 30/80）**：专家轨迹每次 `calc_checkout` 一次算对就交卷，缺乏“超预算 → 回溯换品/换券”的纠偏示范。`v2_sft` 因此几乎每题只调用 1 次 `calc_checkout` 就提交（80/80），导致多商品 `hard` 题 `pass^1` 仅 `21.4%`。
+3. **护栏的分布偏移代价**：`v2_sft_harness` 虽将 `PICKED_PITFALL_ITEM` 压到 `0`、`OVER_BUDGET` 从 `30 → 22`、`hard` 拉升 `+7.2pp`，但因 SFT 训练未见过护栏追问消息（OOD），导致 **`TOOL_ERROR` 从 `12 → 32`**、`EXCESSIVE_TOOL_CALLS` 从 `0 → 19`、**平均 Tokens 暴涨 `+55%`（`16.5K → 25.6K`）**，Avg Reward 反而微降（`0.7254 → 0.7188`）。
+4. **`v3_grpo` 黄金冷启动起点**：`48.8%` 基础通过率 + `100.0%` 格式解析 + 错题高度集中在 `OVER_BUDGET`，使 GRPO `G=4` 组内采样方差最饱满，非常适合直接进入 **Step 3-B：`notebooks/03_colab_v3_grpo_rl.ipynb`**，让 RLVR 奖励驱动模型学会超预算回溯纠偏。
