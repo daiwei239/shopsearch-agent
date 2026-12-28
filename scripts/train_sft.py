@@ -40,6 +40,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-ratio", type=float, default=0.05, help="Cosine warmup ratio.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
+        "--gradient-checkpointing",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Enable gradient checkpointing ('auto' disables it on >=65GB GPUs like A100-80GB/H100 for faster BF16 SFT).",
+    )
+    parser.add_argument(
         "--load-in-4bit",
         choices=["auto", "true", "false"],
         default="auto",
@@ -101,9 +107,14 @@ def main() -> None:
     else:
         use_4bit = args.load_in_4bit == "true"
 
+    if args.gradient_checkpointing == "auto":
+        use_grad_ckpt = not (not use_4bit and vram_gb >= 65.0)
+    else:
+        use_grad_ckpt = args.gradient_checkpointing == "true"
+
     print(
         f"=== Loading tokenizer & model: {args.model} | dtype={compute_dtype} | "
-        f"load_in_4bit={use_4bit} | vram={vram_gb:.1f}GB | device={device} ==="
+        f"load_in_4bit={use_4bit} | grad_ckpt={use_grad_ckpt} | vram={vram_gb:.1f}GB | device={device} ==="
     )
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=False)
     if tokenizer.pad_token_id is None:
@@ -165,9 +176,11 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs)
     model.config.use_cache = False
     if use_4bit:
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-    else:
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=use_grad_ckpt)
+    elif use_grad_ckpt:
         model.gradient_checkpointing_enable()
+        model.enable_input_require_grads()
+    else:
         model.enable_input_require_grads()
 
     def _compute_masked_ce_loss(in_ids: torch.Tensor, attn: torch.Tensor, lbls: torch.Tensor) -> torch.Tensor:
