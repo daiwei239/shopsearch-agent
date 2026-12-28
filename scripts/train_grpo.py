@@ -25,6 +25,7 @@ from shopsearch_agent.train.grpo_core import (
     select_curriculum_tasks,
 )
 from shopsearch_agent.train.masking import (
+    assert_no_double_encoded_tool_args,
     normalize_messages_for_hf_template,
     tokenize_chat_with_assistant_mask,
 )
@@ -227,6 +228,7 @@ def main() -> None:
             prompt_len = int(input_ids.shape[1])
             temp = args.temperature if temperature is None else float(temperature)
             gen_kwargs: dict[str, Any] = {
+                "attention_mask": torch.ones_like(input_ids),
                 "max_new_tokens": int(max_tokens or args.max_new_tokens),
                 "pad_token_id": tokenizer.pad_token_id,
                 "eos_token_id": tokenizer.eos_token_id,
@@ -308,6 +310,7 @@ def main() -> None:
         f"G={args.group_size} optim={optim_name} 4bit={use_4bit} kl_beta={args.kl_beta} lr={args.lr} ==="
     )
     t_start = time.time()
+    checked_template = False
 
     try:
         for step in range(1, args.steps + 1):
@@ -331,6 +334,14 @@ def main() -> None:
                 group_rewards: list[float] = []
                 for g in range(args.group_size):
                     traj = runner.run_episode(conn, task, trial_idx=g)
+                    if not checked_template and any(
+                        isinstance(m, dict) and m.get("tool_calls") for m in traj.messages
+                    ):
+                        assert_no_double_encoded_tool_args(
+                            tokenizer, traj.messages, tools=tool_schemas
+                        )
+                        print("GRPO template sanity check OK (no double-encoded tool args).", flush=True)
+                        checked_template = True
                     r = float(traj.verification.get("reward", 0.0))
                     p = bool(traj.verification.get("passed", False))
                     group_trajs.append(traj)

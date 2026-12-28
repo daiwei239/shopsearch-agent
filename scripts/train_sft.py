@@ -117,11 +117,13 @@ def main() -> None:
         rendered_preview = assert_no_double_encoded_tool_args(
             tokenizer, train_raw[0]["messages"], tools=tool_schemas
         )
-        tc_match = re.search(r"<tool_call>.*?</tool_call>", rendered_preview, flags=re.DOTALL)
+        tc_match = re.search(
+            r"<tool_call>\s*\{.*?\}\s*</tool_call>", rendered_preview, flags=re.DOTALL
+        )
         if tc_match:
             print(f"Template sanity check OK. First tool_call:\n{tc_match.group(0)}")
         else:
-            print("Template sanity check OK (no <tool_call> block in first sample).")
+            print("Template sanity check OK (no JSON <tool_call> block in first sample).")
 
     print(f"Tokenizing with assistant-only observation masking: train={len(train_raw)}, val={len(val_raw)}")
     train_ds = [

@@ -50,10 +50,13 @@
   - `notebooks/02_colab_v2_sft_coldstart.ipynb`（已完成，提交 `1d66984`）& `notebooks/03_colab_v3_grpo_rl.ipynb`（待运行；所有代码 cell 首行均含中文 `# [Step X]` 标题注释）
   - `tests/test_train_step3.py`（离线单元测试：专家 SFT 防泄露、Observation Masking、**HF 模板防双重转义回归测试**、GRPO 数学与轻量同步白名单，全量 **23/23 通过**）
   - **已实测 `v2_sft` 指标（详见 `docs/02_experiment_and_debug_log.md`）**：L4 BF16 LoRA 实测 Observation Masking 仅 **`8.2%`** assistant tokens（`74,867 / 910,877`）参与梯度，`val_loss=0.0166`（耗时 `36.5 min`）；80 题 `eval.jsonl` 上 **`v2_sft` 达 `pass^1 = 48.8%`**（Reward **`0.7254`**、解析率 **`100.0%`**、`5.50` 调用、`16538.8` tok、`PICKED_PITFALL_ITEM: 37→4`，主瓶颈 **`OVER_BUDGET (30)`**），**`v2_sft_harness` 达 `pass^1 = 50.0%`**（Reward `0.7188`、`PICKED_PITFALL_ITEM: 0`，副作用 `TOOL_ERROR: 12→32`、`25593.8` tok）。
+- **Step 4（Contextual Bandit 动态路由 + 帕累托前沿）**：**代码已完成并全量单测通过，已接入 `03_colab_v3_grpo_rl.ipynb` `[Step 7]`**
+  - `src/shopsearch_agent/routing/`：`features.py`（8 维纯 query 文本可观测特征提取，严禁读隐藏字段）、`bandit.py`（零依赖纯 Python `LinUCBRouter`、多策略轨迹对齐、在线 prequential / 分层 K-Fold CV / 规则路由 / Oracle 对比、帕累托前沿、Markdown 与离线 SVG HTML 报告）
+  - `scripts/run_bandit_router.py`（一键产出 `pareto_summary.json`、`pareto_report.md`、`pareto_chart.html`、`bandit_router.json`）
+  - `tests/test_bandit_router.py`（特征边界、LinUCB 收敛与 JSON 往返、帕累托过滤、端到端 CLI 测试）
 - **下一步**：
-  - 提交本次文档更新并 `git push` 后，在 Colab Pro 打开并运行 `notebooks/03_colab_v3_grpo_rl.ipynb`（从 Drive 的 `v2_sft_qwen25_3b` 出发，推荐优先用 A100 或 L4 跑 `30` steps 在线 GRPO），重点观察 `OVER_BUDGET` 与 `hard` 难度提升，以及 `v3_grpo` `pass^3`；
-  - 将 `03_colab_v3_grpo_rl.ipynb` 执行结果（或 `results/` 轻量文件）回传分析；
-  - Step 4 实现 Contextual Bandit 动态路由，输出「效果-成本-延迟」帕累托曲线。
+  - 将本次 Step 3 细节打磨 + Step 4 代码提交并 `git push` 后，在 Colab Pro 打开并运行 `notebooks/03_colab_v3_grpo_rl.ipynb`（从 Drive 的 `v2_sft_qwen25_3b` 出发，推荐优先用 A100 或 L4 跑 `30` steps 在线 GRPO），跑完 `[Step 7]` 会自动产出 `v4_bandit_pareto` 帕累托报告；
+  - 将 `03_colab_v3_grpo_rl.ipynb` 执行结果（或 `results/` 轻量文件）回传分析并归档。
 
 ---
 
@@ -91,4 +94,6 @@ python scripts/build_sft_dataset.py --help
 python scripts/train_sft.py --help
 python scripts/train_grpo.py --help
 python scripts/publish_results.py --help
+# 查看 Step 4 Contextual Bandit 路由与帕累托前沿 CLI
+python scripts/run_bandit_router.py --help
 ```

@@ -12,6 +12,12 @@ ALLOWLIST_FILENAMES = {
     "summary.json",
     "report.md",
     "comparison.md",
+    "comparison_v2.md",
+    "comparison_v3_full.md",
+    "pareto_report.md",
+    "pareto_summary.json",
+    "pareto_chart.html",
+    "bandit_router.json",
     "train_metrics.json",
     "sft_stats.json",
     "grpo_metrics.jsonl",
@@ -63,7 +69,19 @@ def _run_git_push(dst: Path, commit_msg: str) -> None:
         print("No new result changes to commit.")
         return
     msg = commit_msg or f"chore(results): publish cloud metrics to {dst}"
-    subprocess.run(["git", "commit", "-m", msg], check=True)
+    user_name = subprocess.run(
+        ["git", "config", "user.name"], capture_output=True, text=True
+    ).stdout.strip()
+    commit_cmd = ["git"]
+    if not user_name:
+        commit_cmd += [
+            "-c",
+            "user.name=colab-runner",
+            "-c",
+            "user.email=colab-runner@users.noreply.github.com",
+        ]
+    commit_cmd += ["commit", "-m", msg]
+    subprocess.run(commit_cmd, check=True)
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if token:

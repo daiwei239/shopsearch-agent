@@ -43,18 +43,24 @@
 │   │   ├── guardrails.py                  # 纯可观测提交前护栏（格式/画像/避坑笔记/结算核验）
 │   │   ├── client.py                      # 零依赖 OpenAI 兼容 HTTP 客户端（vLLM / 外部 API）
 │   │   └── runner.py                      # 多轮 ReAct/FC 循环、安全截断与轨迹录制
-│   └── eval/
-│       ├── tasks.py                       # Easy/Medium/Hard 三层可解性保障任务生成器
-│       ├── verifier.py                    # 确定性 RLVR Verifier + Reward Shaping + pass^k + 坏例归因
-│       └── report.py                      # 轨迹 JSONL 读写、汇总报告渲染与 RFT 过滤导出
+│   ├── eval/
+│   │   ├── tasks.py                       # Easy/Medium/Hard 三层可解性保障任务生成器
+│   │   ├── verifier.py                    # 确定性 RLVR Verifier + Reward Shaping + pass^k + 坏例归因
+│   │   └── report.py                      # 轨迹 JSONL 读写、汇总报告渲染与 RFT 过滤导出
+│   └── routing/
+│       ├── features.py                    # 纯 query 可观测复杂度特征提取（严禁读隐藏字段）
+│       └── bandit.py                      # 零依赖 LinUCB 动态路由器 + 帕累托前沿与 HTML/MD 报告
 ├── scripts/
 │   ├── init_sandbox.py                    # 一键构建 data/sandbox.db 与 train/eval 任务集
 │   ├── demo_oracle_eval.py                # Oracle vs 朴素 Baseline 对比验证脚本
 │   ├── run_eval.py                        # 批量评测 CLI（支持并发、断点续跑、护栏开关、RFT 导出）
-│   └── compare_runs.py                    # 多轮评测 summary.json 横向消融对比表脚本
+│   ├── compare_runs.py                    # 多轮评测 summary.json 横向消融对比表脚本
+│   └── run_bandit_router.py               # Step 4 Contextual Bandit 路由与帕累托报告 CLI
 ├── tests/
 │   ├── test_sandbox_and_verifier.py       # 沙盒、BM25、结算数学、任务可解性与 Verifier 单元测试
-│   └── test_agent_runner_and_report.py    # Harness 解析、护栏自修复、截断、报告与对比脚本单元测试
+│   ├── test_agent_runner_and_report.py    # Harness 解析、护栏自修复、截断、报告与对比脚本单元测试
+│   ├── test_train_step3.py                # SFT 防泄露、Masking、防双重转义、GRPO 数学单测
+│   └── test_bandit_router.py              # Step 4 特征提取、LinUCB 收敛与帕累托前沿单测
 └── data/                                  # 运行 init_sandbox.py 后本地生成（已 gitignore）
 ```
 
@@ -68,7 +74,7 @@
 | **Step 1** 离线沙盒 + Eval-First | **已完成** | 搭建毫秒级 SQLite 电商/笔记双库沙盒、6 工具、320 道保证可解任务与确定性 Verifier | `src/shopsearch_agent/`、`scripts/`、`tests/` |
 | **Step 2** 轻量 Agent Harness + 评测闭环 | **已完成（已实测）** | 自研零依赖多轮 Harness、可观测护栏、Badcase 报告、多版本消融对比表与 RFT 轨迹导出 | `src/shopsearch_agent/agent/`、`eval/report.py`、`scripts/run_eval.py`、`scripts/compare_runs.py`、`notebooks/01_colab_v0_baseline_eval.ipynb` |
 | **Step 3** 数据飞轮 + 多轮 GRPO | 进行中（`v2_sft` 已达 `48.8%`/`50.0%`） | SFT 冷启动已完成并突破 `v0`（`+17.6pp`）；下一步跑多轮在线 GRPO 攻克 `OVER_BUDGET` 与 `hard` 回溯纠偏 | `notebooks/02_colab_v2_sft_coldstart.ipynb`（已完成）、`notebooks/03_colab_v3_grpo_rl.ipynb`（待跑） |
-| **Step 4** Bandit 动态路由 | 待开始 | Contextual Bandit 按复杂度动态分发「规则/小模型」vs「GRPO Agent/强模型」 | 效果-成本-延迟帕累托前沿图与总结报告 |
+| **Step 4** Bandit 动态路由 | **代码已完成**（待 `v3_grpo` 轨迹实跑） | 纯 Python `LinUCB` 动态路由 + 效果-成本-延迟帕累托前沿报告与离线 HTML 图表 | `src/shopsearch_agent/routing/`、`scripts/run_bandit_router.py`、`tests/test_bandit_router.py` |
 
 ---
 
