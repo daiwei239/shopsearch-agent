@@ -51,13 +51,24 @@
   - **已实测指标（详见 `docs/02_experiment_and_debug_log.md`）**：
     - `v2_sft`（L4 BF16 LoRA，`8.2%` assistant tok）：**`pass^1 = 48.8%`**（Reward `0.7254`，解析 `100%`，`16538.8` tok，`PICKED_PITFALL_ITEM: 37→4`，`hard: 21.4%`）；`v2_sft_harness`：`50.0%`（Reward `0.7188`，`PICKED_PITFALL_ITEM: 0`，`25593.8` tok，`TOOL_ERROR: 12→32`）。
     - `v3_grpo`（A100-40GB 30 steps，`rollout_bs=16` 提速 **4.1×**、0 OOM）：`pass^1 = 47.5%`（Reward `0.7245`，解析 `100%`，`16429.5` tok，**`hard: 21.4%→35.7%` (+14.3pp)**，`TOOL_ERROR: 12→9`，`PICKED_PITFALL_ITEM: 4→3`）；`v3_grpo_pass3`（240 条 `temp=0.6`）：`pass^1=42.1% / pass^2=27.5% / pass^3=21.2%`。
-- **Step 4（Contextual Bandit 动态路由 + 帕累托前沿）**：**已完成并完成 80 题实测验收（提交 `c0ee6ff`，全量单测 `28/28` 通过）**
+- **Step 4（Contextual Bandit 动态路由 + 帕累托前沿）**：**已完成并完成 80 题实测验收（提交 `c0ee6ff`）**
   - `src/shopsearch_agent/routing/`：`features.py`（8 维纯 query 文本可观测特征提取，严禁读隐藏字段）、`bandit.py`（零依赖纯 Python `LinUCBRouter`、多策略对齐、在线 prequential / 分层 K-Fold CV / 规则路由 / Oracle、双口径帕累托前沿、Markdown & 离线 SVG HTML 报告）
-  - **已实测指标**：`contextual_cv(λ=0.10)` 自动学出 **`easy` 79%→`v0_baseline` / `medium` 86%→`v2_sft` / `hard` 100%→`v3_grpo` / `v2_sft_harness` 0%**，突破全场最高 **`pass^1 = 53.8%` / Reward `0.7379` / `16,520.0` tok**（双口径帕累托最优，严格支配所有单策略；`oracle(λ=0.10)=70.0%`）；`linucb_online(λ=0.05/0.20)` 分别达 `52.0%` / `50.7%`。
-- **可选后续迭代方向**：
-  - 均衡课程权重 + 更长步数 GRPO（修复 `medium` 轻微回落）；
-  - 在 SFT 冷启动中注入“超预算 → 回溯换品/换券”反例纠偏轨迹（直击 `OVER_BUDGET` 主瓶颈）；
-  - 升级底座至 `Qwen3-4B / 7B` 与同卡基准重新采集延迟做完整同硬件延迟-成本帕累托曲线。
+  - **已实测指标（3B）**：`contextual_cv(λ=0.10)` 自动学出 **`easy` 79%→`v0_baseline` / `medium` 86%→`v2_sft` / `hard` 100%→`v3_grpo` / `v2_sft_harness` 0%**，突破 **`pass^1 = 53.8%` / Reward `0.7379` / `16,520.0` tok**（双口径帕累托最优；`oracle(λ=0.10)=70.0%`）。
+- **Route A 负例回溯对照（Notebook 04，提交 `5c30cfa`–`b03dd6b`，A100-80GB）**：**已完成**
+  - `v25_sft`（含 `106` 条未 Mask 超预算回溯示范）：`pass^1=41.2%` / `0.6951` / `pass^3=23.8%` / `PICKED_PITFALL_ITEM: 0` / `OVER_BUDGET: 41`；
+  - `v35_grpo`（30 steps）：`pass^1=41.2%` / `0.7031` / **`pass^3=31.2%`** (+10.0pp vs `v3_grpo_pass3`)；证伪“无 Mask 负例直接进 SFT 污染贪婪起步动作”。
+- **Clean CoT + 3B→7B Scaling + 7B GRPO + 3B↔7B 路由（Notebook 05，提交 `6bdc503` / `4215278`，A100-80GB）**：**已完成**
+  - `v2_sft_cot_3b`（`240/240` Clean CoT）：`pass^1=46.2%`（采样 `49.2%`, `pass^3=32.5%`）；
+  - `v0_7b`（7B 基座）：`10.0%` / `PRICE_MISMATCH: 33`；
+  - `v2_sft_cot_7b`：**`pass^1=60.0%`** / `0.7802` / `pass^3=36.2%` / `OVER_BUDGET: 29`；
+  - `v3_grpo_cot_7b`（20 steps，`kl=0.0005`）：`pass^1=58.8%`（**`hard: 35.7%→50.0%`**），采样 **`pass^1=61.3% / pass^2=54.6% / pass^3=51.2%` (+15.0pp)**；
+  - **`v5_bandit`（3B↔7B）**：`contextual_cv(λ=0.05)` 达 **`65.0%` / `0.8079`**；`λ=0.10` 达 **`63.7%`（+3.7pp，延迟 `-9.6%`）**，双口径帕累托最优（`oracle=77.5%`）。
+- **GRPO 2.0（DAPO + 连续预算 Shaping + 600 题防泄露专训集，Notebook 06，提交 `49357c4` / `54a98b6`，A100-80GB）**：**已完成并完成 80 题实测验收（全量单测 `34/34` 通过）**
+  - 复用 `v2_sft_cot_qwen25_7b`，升级 `scripts/build_grpo_tasks.py`（600 题、`signature`/`query` 与 `eval.jsonl` 0 重合）、训练期 `dense_budget_shaping`、DAPO `Clip-Higher [0.20, 0.28]` + `Token-level Loss` + 动态重采样 + `AdaptiveHardTaskSampler`（`50 steps, G=6, temp=0.85, mu=2, lr=1e-5, kl_beta=0.008, max_turns=10`, `13903.4s`, `kl: 0.0002→0.0253`, `0` OOM）。
+  - **已实测指标（80 题原标尺）**：
+    - `v36_dapo_7b`：**`pass^1 = 88.8%`**（`easy 87.5% / med 89.3% / hard 89.3%`）、Reward **`0.9271`**、解析 **`100.0%`**、`15530.5` tok（`-8.7%`）、`6141.1 ms`（`-16.3%`）、**`OVER_BUDGET: 29→9`**、其余硬错全 `0`（Top: `EXCESSIVE_TOOL_CALLS: 17`）；
+    - `v36_dapo_7b_pass3`（240 条 `temp=0.6`）：**`pass^1=86.2% / pass^2=84.6% / pass^3=83.8%`**（vs `v2_sft_cot_7b_pass3 +47.6pp`）、Reward **`0.9135`**；
+    - `v6_bandit_dapo`：`static:v36_dapo_7b` 双口径帕累托最优，距 5-arm `oracle(λ=0.10)=90.0%` 仅 `1.2pp`；`contextual_cv(λ=0.50)` 省本点 `78.8% / 13051.4 tok`。
 
 ---
 
@@ -92,6 +103,7 @@ python scripts/compare_runs.py --help
 
 # 查看 Step 3 SFT / GRPO / 云端回传 CLI 参数
 python scripts/build_sft_dataset.py --help
+python scripts/build_grpo_tasks.py --help
 python scripts/train_sft.py --help
 python scripts/train_grpo.py --help
 python scripts/publish_results.py --help

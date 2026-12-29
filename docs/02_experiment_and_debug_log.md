@@ -243,3 +243,140 @@ first assistant msg: {
 - **严格支配全部单策略**：`contextual_cv(λ=0.10)` 达到 **`53.8%` / Reward `0.7379` / `16,520` Tokens**，完全淘汰高成本 `v2_sft_harness`（分配 **`0%`**）——相对 `v0_baseline` **`+22.6pp`**、相对 `v2_sft` **`+5.0pp`（Token `-0.1%`）**、相对 `v3_grpo` **`+6.3pp`**、相对 `v2_sft_harness` **`+3.8pp` 且节省 `35.5%` Tokens**。
 - **在线探索同样有效**：`linucb_online(λ=0.05)` 达 `52.0%`，`linucb_online(λ=0.20)` 以 `16,413` Tokens 达 `50.7%` 并入选双口径帕累托前沿。
 - 距 `oracle(λ=0.10)` 上限（`70.0%`）仍有清晰优化空间，后续可探索：均衡课程 + 更长 GRPO、SFT 注入“超预算回溯换品/换券”反例数据、或升级 `Qwen3-4B / 7B` 底座。
+
+---
+
+## 六、Route A 负例回溯对照实验（Notebook 04，A100-80GB）
+
+> 数据来源：Colab 执行提交 `5c30cfa`–`b03dd6b`（`notebooks/04_colab_v25_v35_route_a_upgrade.ipynb`），80 题 `eval.jsonl` + 16K vLLM。
+
+### 1. 训练配置与过程快照
+
+- **SFT 数据集（`sft_v25_backtrack`）**：严格仅用 `train.jsonl` 240 题，校验通过率 **100.0%**（`train=217 / val=23`，平均 Reward `0.9920`，平均工具调用 `5.94`）；含避坑淘汰示范 `68` 条（`28.3%`），含 **超预算回溯纠偏示范 `106` 条（`44.2%`**：`coupon_backtrack: 83`, `swap_backtrack: 23`）。
+- **`v25_sft` 训练（A100-80GB BF16 LoRA，关闭 `grad_ckpt`）**：`assistant_tokens=80,497 / 918,599`（**`8.8%`**）；3 Epochs 总耗时 **`372.6s`**（`train_loss: 0.2282 → 0.0161`, `val_loss: 0.0303 → 0.0193`）。
+- **`v35_grpo` 训练（均衡课程，30 steps）**：耗时 **`4096.3s ≈ 68.3 分钟`**，`kl` 收敛在 `0.0004 ~ 0.0027`。
+
+### 2. Route A 评测与同卡对比表（80 题）
+
+| 策略 | 采样设置 | `pass^1` | `pass^2` | `pass^3` | Avg Reward | 解析率 | 平均调用 | 平均 Tokens | 延迟 (ms, A100) | Top Badcase |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `v0_baseline_a100` | `temp=0.0`, 1 trial | 27.5% | — | — | 0.2906 | 88.8% | 4.69 | 10411.6 | 7127.7 | `PICKED_PITFALL_ITEM` (39) |
+| `v25_sft` | `temp=0.0`, 1 trial | 41.2% | — | — | 0.6951 | **100.0%** | 5.69 | 17502.2 | 3811.3 | `OVER_BUDGET` (41) |
+| `v25_sft_pass3` | `temp=0.6`, 3 trials | 43.3% | — | 23.8% | 0.6966 | 99.6% | 5.78 | 17868.9 | — | `OVER_BUDGET` (108/240) |
+| `v35_grpo` | `temp=0.0`, 1 trial | 41.2% | — | — | 0.7031 | **100.0%** | 5.69 | 17568.0 | 3774.7 | `OVER_BUDGET` (44) |
+| **`v35_grpo_pass3`** | `temp=0.6`, 3 trials | **46.7%** | 35.8% | **31.2%** | **0.7254** | **100.0%** | 5.72 | 17710.4 | — | `OVER_BUDGET` (111/240) |
+| `contextual_cv(λ=0.10)` | 同卡 Bandit 路由 | 43.8% | — | — | 0.6986 | — | 5.50 | 16798.1 | 4046.9 | 相对 `v35_grpo` 省 `4.4%` tokens |
+
+- **分难度拆解（`temp=0.0`）**：
+
+| 难度 | 题量 | `v25_sft` `pass^1` | `v35_grpo` `pass^1` | `v35_grpo` Avg Reward |
+| :--- | :---: | ---: | ---: | ---: |
+| `easy` | 24 | 58.3% | 66.7% | 0.8312 |
+| `medium` | 28 | 28.6% | 25.0% | 0.6393 |
+| `hard` | 28 | 39.3% | 35.7% | 0.6571 |
+
+### 3. 核心复盘：负例回溯 SFT 污染假说（Case #003）
+
+1. **反直觉现象**：`PICKED_PITFALL_ITEM` 虽降至 **`0`**、且 `v35_grpo_pass3` 稳定性从 `21.2% → 31.2%`（**`+10.0pp`**），但贪婪 `pass^1` 从 `v2_sft` 的 `48.8%` 回落至 `41.2%`，`OVER_BUDGET` 反而从 `30 → 41/44`，同时新引入 `HALLUCINATED_PRODUCT`（`v25_sft: 5`, `v35_grpo: 8`）。
+2. **根因分析**：未对首轮超预算错误步骤做 Mask，直接把“先选超预算商品 → 被打回 → 再换品”喂给 SFT。交叉熵 Loss 会同时强化“第一次选贵/选错商品”的概率分布，导致**贪婪解码直接模仿了错误起步动作**（`calc_checkout` 调用涨到 `109/130` 次，却在预算裁剪上陷入反复超支与幻觉商品）。
+3. **纠偏方案**：停止在 SFT 中混入无 Mask 负例回溯，改为 **Clean CoT**（零负例污染 + 调用 `calc_checkout` 前先写 2 行筛查与预算心算草稿），并升级至 `Qwen2.5-7B-Instruct`（见 Section 七）。
+
+---
+
+## 七、Clean CoT + 3B→7B Scaling + 7B GRPO + 3B↔7B 跨尺寸路由（Notebook 05，A100-80GB）
+
+> 数据来源：Colab 执行提交 `6bdc503` / `4215278`（`notebooks/05_colab_cot_and_7b_scaling.ipynb`），80 题 `eval.jsonl` + 16K vLLM。
+
+### 1. 训练配置与过程快照
+
+- **Clean CoT 数据集（`sft_v26_clean_cot`）**：`train.jsonl` 240 题 **100.0%** 校验通过（`train=217 / val=23`，平均 Reward **`0.9983`**，平均工具调用 `5.53`，含避坑淘汰示范 `78` 条 / `32.5%`，**`240/240` 条含 2 行 Clean CoT 筛查与预算心算草稿**，0 条负例回溯）。
+- **`v2_sft_cot_3b`（A100-80GB BF16 LoRA，`grad_ckpt=False`）**：`assistant_tokens=98,179 / 926,970`（**`10.6%`**）；3 Epochs 耗时 **`385.7s`**（`train_loss: 0.2805 → 0.0109`, `val_loss: 0.0200 → 0.0123`）。
+- **`v2_sft_cot_7b`（A100-80GB BF16 LoRA，`grad_ckpt=True`）**：`trainable params: 40,370,176 / 7,655,986,688`（`0.5273%`）；3 Epochs 耗时 **`859.5s`**（`train_loss: 0.2459 → 0.0103`, `val_loss: 0.0210 → 0.0122`）。
+- **`v3_grpo_cot_7b`（Online GRPO，`steps=20, batch=4, G=4, lr=5e-6, kl_beta=0.04, temp=0.7, max_turns=8`）**：耗时 **`2795.2s ≈ 46.6 分钟`**；`kl` 全程极低（峰值 `0.0026`，终步 **`0.0005`**），说明策略主要收紧了采样方差而未充分探索新动作链。
+
+### 2. 完整 7 组评测结果（80 题 `eval.jsonl`，16K vLLM）
+
+| 策略 | 模型 | 采样设置 | `pass^1` | `pass^2` | `pass^3` | Avg Reward | 解析率 | 平均调用 | 平均 Tokens | 延迟 (ms) | Top Badcase |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `v2_sft_cot_3b` | `v2_sft_cot_3b` | `temp=0.0`, 1 trial | 46.2% | — | — | 0.7060 | 98.8% | 5.12 | 15608.3 | 4708.2 | `OVER_BUDGET` (27) |
+| `v2_sft_cot_3b_pass3` | `v2_sft_cot_3b` | `temp=0.6`, 3 trials | 49.2% | 37.9% | 32.5% | 0.7208 | 98.3% | 5.04 | 15313.4 | — | `OVER_BUDGET` (84) |
+| `v0_7b` | `Qwen2.5-7B-Instruct` | `v0`, `temp=0.0` | 10.0% | — | — | 0.3267 | 97.5% | 4.79 | 7640.0 | 10612.1 | `PRICE_MISMATCH` (33) |
+| **`v2_sft_cot_7b`** | `v2_sft_cot_7b` | `temp=0.0`, 1 trial | **60.0%** | — | — | **0.7802** | **100.0%** | 5.58 | 17016.1 | 7334.6 | `OVER_BUDGET` (29) |
+| `v2_sft_cot_7b_pass3` | `v2_sft_cot_7b` | `temp=0.6`, 3 trials | 54.6% | 42.5% | 36.2% | 0.7498 | **100.0%** | 5.48 | 16820.5 | — | `OVER_BUDGET` (99) |
+| `v3_grpo_cot_7b` | `v3_grpo_cot_7b` | `temp=0.0`, 1 trial | 58.8% | — | — | 0.7762 | **100.0%** | 5.59 | 17329.9 | 6508.5 | `OVER_BUDGET` (31) |
+| **`v3_grpo_cot_7b_pass3`** | `v3_grpo_cot_7b` | `temp=0.6`, 3 trials | **61.3%** | **54.6%** | **51.2%** | **0.7889** | **100.0%** | 5.61 | 17554.0 | — | `OVER_BUDGET` (85) |
+
+- **分难度拆解（`temp=0.0`）**：
+
+| 难度 | 题量 | `v2_sft_cot_3b` | `v2_sft_cot_7b` | **`v3_grpo_cot_7b`** | `7B GRPO vs 7B SFT` |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| `easy` | 24 | 75.0% | 79.2% | **83.3%** | **+4.1pp** |
+| `medium` | 28 | 25.0% | **67.9%** | 46.4% | -21.5pp |
+| **`hard`** | 28 | 42.9% | 35.7% | **50.0%** | **+14.3pp** |
+
+- **Badcase 与工具覆盖亮点（`v3_grpo_cot_7b` vs `v2_sft_cot_7b`）**：
+  - `list_coupons` 覆盖率 **`95.0% → 100.0%`**，`search_products / calc_checkout` 维持 **`100.0%`**；
+  - `VIOLATED_FORBIDDEN_TAG: 4 → 1`、`MISSED_USER_PROFILE: 4 → 1`、`PICKED_PITFALL_ITEM` 保持 **`2`**、`final_answer: 80/80`；
+  - 剩余错题高度收敛至 **`OVER_BUDGET`（29~31 题）**。
+
+### 3. 3B ↔ 7B 跨尺寸 Contextual Bandit 路由（`v5_bandit_3b_7b`）
+
+- 候选 Arm：`v2_sft_cot_3b`, `v0_7b`, `v2_sft_cot_7b`, `v3_grpo_cot_7b`（8 维纯 query 文本特征）。
+
+| 策略 | `pass^1` | Avg Reward | Avg Tokens | Avg Latency (ms) | Pareto (`pass^1`/Reward) | 分配比例 / 说明 |
+| :--- | ---: | ---: | ---: | ---: | :---: | :--- |
+| `static:v2_sft_cot_7b` | 60.0% | 0.7803 | 17016.1 | 7334.6 | — / — | 最强贪婪单策略基线 |
+| `static:v3_grpo_cot_7b` | 58.8% | 0.7763 | 17329.9 | 6508.5 | — / — | `hard` 最强单策略 |
+| `linucb_online(λ=0.20)` | 57.8% | 0.7596 | 16518.3 | 6785.0 | ✅ / ✅ | 在线探索帕累托点 |
+| **`contextual_cv(λ=0.05)`** | **65.0%** | **0.8079** | 16983.3 | 6695.4 | ✅ / ✅ | **全场最高 `pass^1` 与 Reward** |
+| **`contextual_cv(λ=0.10)`** | **63.7%** | **0.8010** | **16918.7** | **6631.3** | ✅ / ✅ | **vs `v2_sft_cot_7b`：`+3.7pp`、延迟 `-9.6%`、Token `-0.6%`** |
+| `oracle(λ=0.10)` *(上限)* | 77.5% | 0.8865 | 15383.9 | 6573.1 | — / — | 理论上限参考 |
+
+- `contextual_cv(λ=0.10)` 自动学出的分工：`easy` **83.3%**（`v3_grpo_cot_7b:62% / v2_sft_cot_7b:29% / v2_sft_cot_3b:8%`） / `medium` **67.9%**（**`v2_sft_cot_7b:100%`**） / `hard` **42.9%**（**`v3_grpo_cot_7b:86%`** `/ v2_sft_cot_3b:14%`）。
+
+---
+
+## 八、GRPO 2.0（DAPO + 连续预算 Shaping + 600 题防泄露专训集，已完成并验收）
+
+> 数据来源：Colab 执行提交 `54a98b6`（代码提交 `49357c4`，`notebooks/06_colab_grpo2_dapo_7b.ipynb`，A100-SXM4-80GB），直接复用 `v2_sft_cot_qwen25_7b`，严格沿用原 `eval.jsonl`（80 题）16K vLLM 评测标尺。
+
+### 1. 针对 Notebook 05 定位的 5 个瓶颈与升级方案
+
+1. **策略几乎未走动**（`20 steps`, `kl=0.0005`）→ 升级为 `50 steps, lr=1e-5, mu=2, kl_beta=0.008`；
+2. **`OVER_BUDGET` 0/1 台阶制造零方差死组** → 新增训练期 `dense_budget_shaping=True`（`passed` 判定严格不变，超预算按 `0.75 * exp(-3.0 * overshoot_ratio)` 连续塑形）；
+3. **回溯步数顶满 & 采样探索偏窄** → 放宽 `max_turns=10, max_efficient_calls=10`, `G=6, temp=0.85`；
+4. **经典对称 Clip & 样本级 Loss** → 升级 **DAPO 三件套**：非对称 `Clip-Higher [0.20, 0.28]` + `Token-level Policy Loss` + `dynamic_resample_rounds=1`（动态重采样补齐零方差组）+ 可选 Dr.GRPO（`--adv-norm-by-std false`）；
+5. **168 道中高难题不够 50 步刷** → `scripts/build_grpo_tasks.py` 生成 **`600` 题防泄露 GRPO 专训集**（`easy:60 / medium:240 / hard:300`，与 `eval.jsonl` `signature` 与 `query` **0 重合**）+ `AdaptiveHardTaskSampler` 在线难例聚焦。
+
+### 2. 训练日志快照（A100-80GB，总耗时约 4h11m）
+
+- **防泄露数据构建**：`train_grpo_large.jsonl` 600 条，`signature 重合=0, query 重合=0, 非 train=0 -> PASS`。
+- **GRPO 2.0 训练（50/50 steps，`rollout_bs=24`, `grad_ckpt=True`）**：耗时 **`13903.4s ≈ 3h52m`**（均速 `4.6 min/step`，全程 **0 OOM**）；
+  - `kl` 平滑从 `0.0002` 爬升至 **`0.0253`**（健康探索甜点区 `0.005~0.03`）；
+  - `clip_frac` 维持非零（`0.001~0.002`），验证 `mu=2` 下 `Clip-Higher` 真实生效；
+  - `resamp=1` 高频激活，绝大多数 step 保持 `active_g = 4/4`。
+
+### 3. 终局评测结果（80 题 `eval.jsonl`，16K vLLM）
+
+| 策略 | 采样设置 | `pass^1` | `pass^2` | `pass^3` | Avg Reward | 解析率 | 平均调用 | 平均 Tokens | 延迟 (ms) | Top Badcase |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`v36_dapo_7b`** | `temp=0.0`, 1 trial | **88.8%** | — | — | **0.9271** | **100.0%** | **5.38** | **15530.5** | **6141.1** | `EXCESSIVE_TOOL_CALLS` (17) |
+| **`v36_dapo_7b_pass3`** | `temp=0.6`, 3 trials (240) | **86.2%** | **84.6%** | **83.8%** | **0.9135** | 99.6% | **5.35** | 15543.5 | — | `EXCESSIVE_TOOL_CALLS` (45) |
+| `v6_bandit_dapo` (`contextual_cv(λ=0.10)`) | 跨尺寸 5-arm 路由 | 87.5% | — | — | 0.9209 | — | 5.39 | 15569.2 | 6181.7 | `medium/hard` 100%→`v36_dapo_7b` |
+| `v6_bandit_dapo` (`contextual_cv(λ=0.50)`) | 省本帕累托点 | 78.8% | — | — | 0.8419 | — | 4.89 | **13051.4** | 6811.3 | 双口径帕累托最优 |
+| `oracle(λ=0.10)` *(5-arm 上限)* | — | 90.0% | — | — | 0.9446 | — | 5.16 | 14330.0 | 6509.3 | `v36_dapo_7b` 距上限仅 **1.2pp** |
+
+- **分难度跃迁（`temp=0.0`，vs `v2_sft_cot_7b` / `v3_grpo_cot_7b`）**：
+
+| 难度 | 题量 | `v2_sft_cot_7b` | `v3_grpo_cot_7b` | **`v36_dapo_7b`** | `vs 7B SFT` |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| `easy` | 24 | 79.2% | 83.3% | **87.5%** | **+8.3pp** |
+| `medium` | 28 | 67.9% | 46.4% | **89.3%** | **+21.4pp** |
+| **`hard`** | 28 | 35.7% | 50.0% | **89.3%** | **+53.6pp** |
+
+- **Badcase 清零与 ROI 收益**：
+  - `OVER_BUDGET` 从 **`29~31` 骤降至 `9`（-70%）**；`TOOL_ERROR: 13`, `EXCESSIVE_TOOL_CALLS: 17`；
+  - 其余全部硬性业务错误（`PICKED_PITFALL_ITEM`、`HALLUCINATED_PRODUCT`、`PRICE_MISMATCH`、`VIOLATED_FORBIDDEN_TAG`、`MISSED_USER_PROFILE`、`MISSING_REQUIRED_TAG`、`INVALID_COUPON`、`OUT_OF_STOCK`、`HALLUCINATED_CITATION`、`MISSING_CITATIONS`）**全部降至 `0`**；
+  - 对比 `v2_sft_cot_7b`：**`pass^1 +28.8pp`**、**`pass^3 +47.6pp`**（`36.2% → 83.8%`），同时 **Tokens `-8.7%`**（`17016.1 → 15530.5`）、**延迟 `-16.3%`**（`7334.6 → 6141.1 ms`）。
+
+> *科学严谨性说明*：`train_grpo_large.jsonl`（600 题）与 `eval.jsonl`（80 题）在剔除预算后的 `task_leakage_signature` 与 `query` 上均为 **0 重合**；但由于 72 款商品与 12 张优惠券池在沙盒内共享，该成绩反映的是**同沙盒域内（in-domain）泛化**。后续若推进线上落地，应补充 **OOD 新商品冷启动泛化评测**（并适当加强工具调用步数效率约束以压低 `EXCESSIVE_TOOL_CALLS`）。
