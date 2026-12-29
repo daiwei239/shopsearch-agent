@@ -19,6 +19,7 @@ from shopsearch_agent.eval.tasks import generate_tasks
 from shopsearch_agent.sandbox.schema import init_db
 from shopsearch_agent.sandbox.seed_data import populate_seed_data
 from shopsearch_agent.train.grpo_core import (
+    AdaptiveHardTaskSampler,
     compute_group_advantages,
     compute_grpo_objective_scalar,
     select_curriculum_tasks,
@@ -263,6 +264,70 @@ class TestTrainStep3(unittest.TestCase):
         # Curriculum sampling returns requested batch size
         sampled = select_curriculum_tasks(self.train_tasks, batch_size=6, rng=random.Random(7))
         self.assertEqual(len(sampled), 6)
+
+    def test_dapo_clip_higher_and_dr_grpo_advantages(self) -> None:
+        # Dr.GRPO mean-centered advantages (norm_by_std=False)
+        adv_raw, is_zero = compute_group_advantages([0.2, 0.6, 1.0, 0.6], norm_by_std=False)
+        self.assertFalse(is_zero)
+        self.assertAlmostEqual(sum(adv_raw), 0.0, places=6)
+        self.assertAlmostEqual(adv_raw[2], 0.4, places=6)
+        self.assertAlmostEqual(adv_raw[0], -0.4, places=6)
+
+        # Clip-Higher allows positive advantage ratio up to 1 + clip_eps_high (1.28)
+        # while symmetric clip caps at 1.20
+        lp_new = -0.75  # diff = +0.25 -> ratio = exp(0.25) ~= 1.284
+        lp_old = -1.0
+        loss_sym, _ = compute_grpo_objective_scalar(
+            new_logps=[lp_new],
+            old_logps=[lp_old],
+            ref_logps=[lp_old],
+            mask=[1],
+            advantage=1.0,
+            clip_eps=0.2,
+            kl_beta=0.0,
+            clip_eps_high=0.2,
+        )
+        loss_dapo, _ = compute_grpo_objective_scalar(
+            new_logps=[lp_new],
+            old_logps=[lp_old],
+            ref_logps=[lp_old],
+            mask=[1],
+            advantage=1.0,
+            clip_eps=0.2,
+            kl_beta=0.0,
+            clip_eps_high=0.28,
+        )
+        self.assertAlmostEqual(loss_sym, -1.20, places=5)
+        self.assertAlmostEqual(loss_dapo, -1.28, places=5)
+        self.assertLess(loss_dapo, loss_sym)
+
+    def test_adaptive_hard_task_sampler_prioritizes_mixed_and_downweights_mastered(self) -> None:
+        t_mixed, t_mastered, t_unseen, t_stuck = self.train_tasks[:4]
+        uniform_w = {"easy": 1.0, "medium": 1.0, "hard": 1.0}
+        sampler = AdaptiveHardTaskSampler(
+            [t_mixed, t_mastered, t_unseen, t_stuck],
+            curriculum_weights=uniform_w,
+        )
+        # Mixed outcome -> highest weight (2.0)
+        sampler.update(t_mixed.task_id, [True, False, True, False], is_zero_var=False)
+        # Mastered -> lowest weight (0.25)
+        sampler.update(t_mastered.task_id, [True, True, True, True], is_zero_var=True)
+        # Stuck zero-variance x3 -> cooled down (0.5)
+        for _ in range(3):
+            sampler.update(t_stuck.task_id, [False, False, False, False], is_zero_var=True)
+
+        w_mixed = sampler.task_weight(t_mixed)
+        w_unseen = sampler.task_weight(t_unseen)
+        w_stuck = sampler.task_weight(t_stuck)
+        w_mastered = sampler.task_weight(t_mastered)
+        self.assertGreater(w_mixed, w_unseen)
+        self.assertGreater(w_unseen, w_stuck)
+        self.assertGreater(w_stuck, w_mastered)
+
+        picked = sampler.sample(2, rng=random.Random(123), exclude_ids={t_mastered.task_id})
+        self.assertEqual(len(picked), 2)
+        self.assertEqual(len({t.task_id for t in picked}), 2)
+        self.assertNotIn(t_mastered.task_id, {t.task_id for t in picked})
 
     def test_hf_template_normalization_prevents_double_encoded_tool_args(self) -> None:
         class QwenLikeTokenizer:

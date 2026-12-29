@@ -40,6 +40,7 @@ def verify_recommendation(
     retrieved_product_ids: set[str] | None = None,
     retrieved_note_ids: set[str] | None = None,
     max_efficient_calls: int = 8,
+    dense_budget_shaping: bool = False,
 ) -> VerificationResult:
     """Verify an AgentRecommendation deterministically against SQLite sandbox.
 
@@ -125,6 +126,9 @@ def verify_recommendation(
                 f"超出预算: 实付 ¥{computed_final:.2f} > 预算 ¥{c.max_budget:.2f}"
             )
             _add_tag(badcase_tags, "OVER_BUDGET")
+            if dense_budget_shaping:
+                overshoot_ratio = (computed_final - c.max_budget) / max(1.0, c.max_budget)
+                budget_score = round(0.75 * math.exp(-3.0 * overshoot_ratio), 4)
 
     # 3. Required tags, rating, forbidden tags & user profile avoids
     constraint_score = 1.0

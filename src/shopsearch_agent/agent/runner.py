@@ -168,6 +168,7 @@ class AgentRunner:
         max_guardrail_retries: int = 2,
         max_tool_output_chars: int = 2000,
         max_tool_calls_per_turn: int = 4,
+        dense_budget_shaping: bool = False,
     ) -> None:
         self.client = client
         self.model_name = model_name
@@ -182,6 +183,7 @@ class AgentRunner:
         self.max_guardrail_retries = max(0, int(max_guardrail_retries))
         self.max_tool_output_chars = int(max_tool_output_chars)
         self.max_tool_calls_per_turn = int(max_tool_calls_per_turn)
+        self.dense_budget_shaping = bool(dense_budget_shaping)
         # Validate prompt version eagerly
         self._system_prompt = get_system_prompt(prompt_version)
 
@@ -310,6 +312,7 @@ class AgentRunner:
             retrieved_product_ids=toolkit.retrieved_product_ids,
             retrieved_note_ids=toolkit.retrieved_note_ids,
             max_efficient_calls=self.max_efficient_calls,
+            dense_budget_shaping=self.dense_budget_shaping,
         )
         ver_dict = asdict(vres)
         if not parse_ok:

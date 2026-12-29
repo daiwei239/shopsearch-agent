@@ -20,6 +20,7 @@ from shopsearch_agent.eval.tasks import load_tasks_jsonl
 from shopsearch_agent.sandbox.schema import init_db
 from shopsearch_agent.sandbox.tools import SandboxToolkit
 from shopsearch_agent.train.grpo_core import (
+    AdaptiveHardTaskSampler,
     append_metrics_jsonl,
     compute_group_advantages,
     select_curriculum_tasks,
@@ -54,9 +55,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-tool-output-chars", type=int, default=2000, help="Tool JSON truncation.")
     parser.add_argument("--temperature", type=float, default=0.7, help="Rollout sampling temperature.")
     parser.add_argument("--lr", type=float, default=5e-6, help="GRPO learning rate.")
-    parser.add_argument("--clip-eps", type=float, default=0.2, help="PPO/GRPO clip epsilon.")
+    parser.add_argument("--clip-eps", type=float, default=0.2, help="PPO/GRPO lower clip epsilon.")
+    parser.add_argument(
+        "--clip-eps-high",
+        type=float,
+        default=-1.0,
+        help="DAPO Clip-Higher upper clip epsilon (<=0 falls back to --clip-eps).",
+    )
+    parser.add_argument(
+        "--loss-aggregation",
+        choices=["sample", "token"],
+        default="sample",
+        help="Loss normalization mode: 'sample' (legacy per-trajectory mean) or 'token' (DAPO token-level).",
+    )
     parser.add_argument("--kl-beta", type=float, default=0.04, help="Schulman k3 KL penalty weight.")
     parser.add_argument("--mu", type=int, default=1, help="Inner PPO update epochs per rollout batch.")
+    parser.add_argument(
+        "--dense-budget-shaping",
+        action="store_true",
+        help="Enable training-only continuous budget overshoot reward shaping to break zero-variance OVER_BUDGET groups.",
+    )
+    parser.add_argument(
+        "--max-efficient-calls",
+        type=int,
+        default=8,
+        help="Tool call count threshold before efficiency penalty applies during rollout scoring.",
+    )
+    parser.add_argument(
+        "--hard-task-mining",
+        action="store_true",
+        help="Enable online AdaptiveHardTaskSampler to focus rollouts on mixed/informative tasks.",
+    )
+    parser.add_argument(
+        "--dynamic-resample-rounds",
+        type=int,
+        default=0,
+        help="Extra DAPO dynamic sampling rounds to replace zero-variance groups within a step.",
+    )
+    parser.add_argument(
+        "--adv-norm-by-std",
+        choices=["true", "false"],
+        default="true",
+        help="Normalize group advantages by std ('false' uses Dr.GRPO mean-centering only).",
+    )
     parser.add_argument("--save-every", type=int, default=10, help="Save LoRA checkpoint every N steps.")
     parser.add_argument("--prompt-version", choices=["v0", "v1"], default="v1", help="Prompt version.")
     parser.add_argument(
@@ -371,8 +412,10 @@ def main() -> None:
         max_turns=args.max_turns,
         temperature=args.temperature,
         max_tokens=args.max_new_tokens,
+        max_efficient_calls=args.max_efficient_calls,
         max_tool_output_chars=args.max_tool_output_chars,
         max_tool_calls_per_turn=4,
+        dense_budget_shaping=args.dense_budget_shaping,
     )
 
     out_dir = Path(args.output_dir)
@@ -393,20 +436,106 @@ def main() -> None:
         if parsed_w:
             curriculum_weights = parsed_w
 
+    clip_high = args.clip_eps if args.clip_eps_high <= 0.0 else float(args.clip_eps_high)
+    adv_norm_by_std = args.adv_norm_by_std == "true"
+    sampler = (
+        AdaptiveHardTaskSampler(tasks, curriculum_weights=curriculum_weights)
+        if args.hard_task_mining
+        else None
+    )
+
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not use_bf16))
     print(
         f"=== Starting Online GRPO: steps={args.steps} batch={args.batch_size} "
         f"G={args.group_size} optim={optim_name} 4bit={use_4bit} kl_beta={args.kl_beta} "
-        f"lr={args.lr} curriculum={curriculum_weights or 'default'} ==="
+        f"lr={args.lr} mu={args.mu} temp={args.temperature} "
+        f"clip=[{args.clip_eps:.2f}, {clip_high:.2f}] loss_agg={args.loss_aggregation} "
+        f"adv_std_norm={adv_norm_by_std} dense_budget={args.dense_budget_shaping} "
+        f"hard_mining={args.hard_task_mining} resample={args.dynamic_resample_rounds} "
+        f"max_turns={args.max_turns} max_eff_calls={args.max_efficient_calls} "
+        f"curriculum={curriculum_weights or 'default'} ==="
     )
     t_start = time.time()
     checked_template = False
 
+    def _run_and_score_tasks(
+        step_tasks: list[Any],
+    ) -> tuple[list[dict[str, Any]], int, int, list[float], list[bool], list[int], list[bool]]:
+        nonlocal checked_template
+        rollout_jobs = [
+            (task, g)
+            for task in step_tasks
+            for g in range(args.group_size)
+        ]
+        flat_trajs = runner.run_episodes_batch(conn, rollout_jobs)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        found_items: list[dict[str, Any]] = []
+        n_active_groups = 0
+        n_skipped = 0
+        rewards_out: list[float] = []
+        passed_out: list[bool] = []
+        calls_out: list[int] = []
+        over_budget_out: list[bool] = []
+
+        for t_idx, task in enumerate(step_tasks):
+            group_trajs = flat_trajs[t_idx * args.group_size : (t_idx + 1) * args.group_size]
+            group_rewards: list[float] = []
+            group_passed: list[bool] = []
+            for traj in group_trajs:
+                if not checked_template and any(
+                    isinstance(m, dict) and m.get("tool_calls") for m in traj.messages
+                ):
+                    assert_no_double_encoded_tool_args(
+                        tokenizer, traj.messages, tools=tool_schemas
+                    )
+                    print("GRPO template sanity check OK (no double-encoded tool args).", flush=True)
+                    checked_template = True
+                r = float(traj.verification.get("reward", 0.0))
+                p = bool(traj.verification.get("passed", False))
+                tags = traj.verification.get("badcase_tags") or []
+                group_rewards.append(r)
+                group_passed.append(p)
+                rewards_out.append(r)
+                passed_out.append(p)
+                calls_out.append(int(traj.metrics.get("num_tool_calls", len(traj.tool_calls))))
+                over_budget_out.append("OVER_BUDGET" in tags)
+
+            advs, is_zero = compute_group_advantages(
+                group_rewards, norm_by_std=adv_norm_by_std
+            )
+            if sampler is not None:
+                sampler.update(task.task_id, group_passed, is_zero)
+            if is_zero:
+                n_skipped += 1
+                continue
+            n_active_groups += 1
+            for traj, adv in zip(group_trajs, advs):
+                enc = tokenize_chat_with_assistant_mask(
+                    tokenizer, traj.messages, tools=tool_schemas, max_length=args.max_length
+                )
+                if sum(enc["assistant_mask"][1:]) == 0:
+                    continue
+                found_items.append({"enc": enc, "adv": float(adv)})
+        return (
+            found_items,
+            n_active_groups,
+            n_skipped,
+            rewards_out,
+            passed_out,
+            calls_out,
+            over_budget_out,
+        )
+
     try:
         for step in range(1, args.steps + 1):
-            batch_tasks = select_curriculum_tasks(
-                tasks, args.batch_size, rng, weights=curriculum_weights
-            )
+            if sampler is not None:
+                batch_tasks = sampler.sample(args.batch_size, rng)
+            else:
+                batch_tasks = select_curriculum_tasks(
+                    tasks, args.batch_size, rng, weights=curriculum_weights
+                )
 
             # 1. Rollout phase (eval mode + KV cache ON)
             model.eval()
@@ -414,56 +543,64 @@ def main() -> None:
             if has_ref_adapter:
                 model.set_adapter("default")
 
-            all_rewards: list[float] = []
-            all_passed: list[bool] = []
-            all_calls: list[int] = []
-            active_items: list[dict[str, Any]] = []
-            active_groups = 0
-            skipped_zero_var = 0
+            (
+                active_items,
+                active_groups,
+                skipped_zero_var,
+                all_rewards,
+                all_passed,
+                all_calls,
+                all_over_budget,
+            ) = _run_and_score_tasks(batch_tasks)
 
-            rollout_jobs = [
-                (task, g)
-                for task in batch_tasks
-                for g in range(args.group_size)
-            ]
-            flat_trajs = runner.run_episodes_batch(conn, rollout_jobs)
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-
-            for t_idx in range(len(batch_tasks)):
-                group_trajs = flat_trajs[t_idx * args.group_size : (t_idx + 1) * args.group_size]
-                group_rewards: list[float] = []
-                for traj in group_trajs:
-                    if not checked_template and any(
-                        isinstance(m, dict) and m.get("tool_calls") for m in traj.messages
-                    ):
-                        assert_no_double_encoded_tool_args(
-                            tokenizer, traj.messages, tools=tool_schemas
-                        )
-                        print("GRPO template sanity check OK (no double-encoded tool args).", flush=True)
-                        checked_template = True
-                    r = float(traj.verification.get("reward", 0.0))
-                    p = bool(traj.verification.get("passed", False))
-                    group_rewards.append(r)
-                    all_rewards.append(r)
-                    all_passed.append(p)
-                    all_calls.append(int(traj.metrics.get("num_tool_calls", len(traj.tool_calls))))
-
-                advs, is_zero = compute_group_advantages(group_rewards)
-                if is_zero:
-                    skipped_zero_var += 1
-                    continue
-                active_groups += 1
-                for traj, adv in zip(group_trajs, advs):
-                    enc = tokenize_chat_with_assistant_mask(
-                        tokenizer, traj.messages, tools=tool_schemas, max_length=args.max_length
+            resample_rounds_used = 0
+            seen_step_ids = {t.task_id for t in batch_tasks}
+            while (
+                resample_rounds_used < max(0, args.dynamic_resample_rounds)
+                and active_groups < args.batch_size
+                and skipped_zero_var > 0
+            ):
+                need = min(args.batch_size - active_groups, skipped_zero_var)
+                if need <= 0:
+                    break
+                resample_rounds_used += 1
+                if sampler is not None:
+                    extra_tasks = sampler.sample(need, rng, exclude_ids=seen_step_ids)
+                else:
+                    extra_pool = [t for t in tasks if t.task_id not in seen_step_ids]
+                    if len(extra_pool) < need:
+                        extra_pool = list(tasks)
+                    extra_tasks = select_curriculum_tasks(
+                        extra_pool, need, rng, weights=curriculum_weights
                     )
-                    if sum(enc["assistant_mask"][1:]) == 0:
-                        continue
-                    active_items.append({"enc": enc, "adv": float(adv)})
+                if not extra_tasks:
+                    break
+                seen_step_ids.update(t.task_id for t in extra_tasks)
+                (
+                    ex_items,
+                    ex_active,
+                    ex_skipped,
+                    ex_rewards,
+                    ex_passed,
+                    ex_calls,
+                    ex_over_budget,
+                ) = _run_and_score_tasks(extra_tasks)
+                all_rewards.extend(ex_rewards)
+                all_passed.extend(ex_passed)
+                all_calls.extend(ex_calls)
+                all_over_budget.extend(ex_over_budget)
+                skipped_zero_var += ex_skipped
+                room = args.batch_size - active_groups
+                if ex_active > 0 and room > 0:
+                    add_groups = min(ex_active, room)
+                    active_groups += add_groups
+                    max_add_items = add_groups * args.group_size
+                    active_items.extend(ex_items[:max_add_items])
 
             step_loss = 0.0
             step_kl = 0.0
+            step_clip_frac = 0.0
+            total_active_tokens = 0
             if active_items:
                 # 2. Precompute detached old_logps & ref_logps (zero extra base VRAM!)
                 with torch.no_grad():
@@ -485,7 +622,7 @@ def main() -> None:
                                 ref_lp = _seq_token_logps(item["enc"])
                                 item["ref_lp"] = ref_lp.detach()
 
-                # 3. Policy update phase (train mode; gradient checkpointing skipped on A100 >=35GB)
+                # 3. Policy update phase (train mode; gradient checkpointing controlled by --gradient-checkpointing)
                 model.config.use_cache = False
                 if use_grad_ckpt:
                     model.gradient_checkpointing_enable()
@@ -493,27 +630,42 @@ def main() -> None:
 
                 valid_items = [it for it in active_items if it["old_lp"].numel() > 0]
                 n_active = len(valid_items)
+                total_active_tokens = sum(int(it["old_lp"].numel()) for it in valid_items)
                 loss_vals: list[float] = []
                 kl_vals: list[float] = []
-                if n_active > 0:
+                total_loss_sum = 0.0
+                total_kl_sum = 0.0
+                total_clipped_toks = 0.0
+                total_seen_toks = 0
+                if n_active > 0 and total_active_tokens > 0:
                     for _ in range(max(1, args.mu)):
                         optimizer.zero_grad(set_to_none=True)
                         for item in valid_items:
                             new_lp = _seq_token_logps(item["enc"])
                             log_ratio = torch.clamp(new_lp - item["old_lp"], -20.0, 20.0)
                             ratio = torch.exp(log_ratio)
-                            clipped = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                            clipped = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + clip_high)
                             adv = item["adv"]
                             surr1 = ratio * adv
                             surr2 = clipped * adv
                             delta = torch.clamp(item["ref_lp"] - new_lp, -20.0, 20.0)
                             kl = torch.exp(delta) - delta - 1.0
                             tok_loss = -torch.minimum(surr1, surr2) + args.kl_beta * kl
-                            traj_loss = tok_loss.mean()
-                            traj_kl = kl.mean()
-                            scaler.scale(traj_loss / n_active).backward()
-                            loss_vals.append(float(traj_loss.item()))
-                            kl_vals.append(float(traj_kl.item()))
+
+                            is_clipped = (ratio < (1.0 - args.clip_eps)) | (ratio > (1.0 + clip_high))
+                            total_clipped_toks += float(is_clipped.float().sum().item())
+                            total_seen_toks += int(new_lp.numel())
+
+                            if args.loss_aggregation == "token":
+                                scaler.scale(tok_loss.sum() / total_active_tokens).backward()
+                                total_loss_sum += float(tok_loss.sum().item())
+                                total_kl_sum += float(kl.sum().item())
+                            else:
+                                traj_loss = tok_loss.mean()
+                                traj_kl = kl.mean()
+                                scaler.scale(traj_loss / n_active).backward()
+                                loss_vals.append(float(traj_loss.item()))
+                                kl_vals.append(float(traj_kl.item()))
                         scaler.unscale_(optimizer)
                         torch.nn.utils.clip_grad_norm_(
                             [p for p in model.parameters() if p.requires_grad], 1.0
@@ -523,16 +675,27 @@ def main() -> None:
 
                 if use_grad_ckpt:
                     model.gradient_checkpointing_disable()
-                step_loss = sum(loss_vals) / max(1, len(loss_vals))
-                step_kl = sum(kl_vals) / max(1, len(kl_vals))
+                if args.loss_aggregation == "token":
+                    step_loss = total_loss_sum / max(1, total_seen_toks)
+                    step_kl = total_kl_sum / max(1, total_seen_toks)
+                else:
+                    step_loss = sum(loss_vals) / max(1, len(loss_vals))
+                    step_kl = sum(kl_vals) / max(1, len(kl_vals))
+                step_clip_frac = total_clipped_toks / max(1, total_seen_toks)
 
             rec = {
                 "step": step,
                 "reward_mean": round(sum(all_rewards) / max(1, len(all_rewards)), 4),
                 "pass_rate": round(sum(1 for x in all_passed if x) / max(1, len(all_passed)), 4),
+                "over_budget_rate": round(
+                    sum(1 for x in all_over_budget if x) / max(1, len(all_over_budget)), 4
+                ),
                 "avg_tool_calls": round(sum(all_calls) / max(1, len(all_calls)), 2),
                 "active_groups": active_groups,
                 "skipped_zero_var_groups": skipped_zero_var,
+                "resample_rounds_used": resample_rounds_used,
+                "active_tokens": total_active_tokens,
+                "clip_frac": round(step_clip_frac, 4),
                 "loss": round(step_loss, 5),
                 "kl": round(step_kl, 5),
                 "elapsed_sec": round(time.time() - t_start, 1),
@@ -540,8 +703,10 @@ def main() -> None:
             append_metrics_jsonl(rec, metrics_path)
             print(
                 f"[GRPO {step}/{args.steps}] reward={rec['reward_mean']:.4f} "
-                f"pass={rec['pass_rate'] * 100:.1f}% calls={rec['avg_tool_calls']:.2f} "
-                f"active_g={active_groups}/{len(batch_tasks)} loss={rec['loss']:.4f} "
+                f"pass={rec['pass_rate'] * 100:.1f}% over_b={rec['over_budget_rate'] * 100:.1f}% "
+                f"calls={rec['avg_tool_calls']:.2f} active_g={active_groups}/{args.batch_size} "
+                f"resamp={resample_rounds_used} tok={total_active_tokens} "
+                f"clip={rec['clip_frac']:.3f} loss={rec['loss']:.4f} "
                 f"kl={rec['kl']:.4f} t={rec['elapsed_sec']}s",
                 flush=True,
             )

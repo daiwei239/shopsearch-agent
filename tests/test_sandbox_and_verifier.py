@@ -10,7 +10,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from shopsearch_agent.eval.tasks import AgentRecommendation, generate_tasks
+from shopsearch_agent.eval.tasks import (
+    AgentRecommendation,
+    generate_grpo_train_tasks,
+    generate_tasks,
+    task_leakage_signature,
+)
 from shopsearch_agent.eval.verifier import (
     compute_pass_at_k,
     summarize_eval_results,
@@ -233,6 +238,61 @@ class TestShopSearchSandboxAndVerifier(unittest.TestCase):
         # Aggregator sanity
         summary = summarize_eval_results([], [])
         self.assertEqual(summary["num_tasks"], 0)
+
+    def test_dense_budget_shaping_monotonic_and_preserves_strict_pass(self) -> None:
+        tasks = generate_tasks(self.conn, num_train=30, num_eval=10, seed=19)
+        medium = next(t for t in tasks if t.difficulty == "medium")
+        ref = medium.reference_solution
+        final_price = float(ref["reported_final_price"])
+
+        # Slightly over budget (¥10 over) vs far over budget (¥200 over)
+        medium_slight = medium
+        medium_slight.constraints.max_budget = max(1.0, final_price - 10.0)
+        rec = AgentRecommendation(
+            recommended_product_ids=ref["recommended_product_ids"],
+            applied_coupon_ids=ref["applied_coupon_ids"],
+            cited_note_ids=ref["cited_note_ids"],
+            reported_final_price=final_price,
+        )
+        r_slight_legacy = verify_recommendation(self.conn, medium_slight, rec, dense_budget_shaping=False)
+        r_slight_dense = verify_recommendation(self.conn, medium_slight, rec, dense_budget_shaping=True)
+        self.assertFalse(r_slight_legacy.passed)
+        self.assertFalse(r_slight_dense.passed)
+        self.assertIn("OVER_BUDGET", r_slight_dense.badcase_tags)
+        self.assertEqual(r_slight_legacy.subscores["budget_score"], 0.0)
+        self.assertGreater(r_slight_dense.subscores["budget_score"], 0.0)
+
+        medium_far = medium
+        medium_far.constraints.max_budget = max(1.0, final_price - 200.0)
+        r_far_dense = verify_recommendation(self.conn, medium_far, rec, dense_budget_shaping=True)
+        self.assertFalse(r_far_dense.passed)
+        self.assertGreater(r_slight_dense.reward, r_far_dense.reward)
+
+        # Passing compliant episode still strictly beats slightly over-budget episode
+        medium_ok = medium
+        medium_ok.constraints.max_budget = final_price + 10.0
+        r_ok = verify_recommendation(self.conn, medium_ok, rec, dense_budget_shaping=True)
+        self.assertTrue(r_ok.passed)
+        self.assertGreater(r_ok.reward, r_slight_dense.reward + 0.30)
+
+    def test_generate_grpo_train_tasks_zero_eval_leakage(self) -> None:
+        base_tasks = generate_tasks(self.conn, num_train=20, num_eval=20, seed=42)
+        eval_tasks = [t for t in base_tasks if t.split == "eval"]
+        grpo_tasks = generate_grpo_train_tasks(
+            self.conn,
+            eval_tasks=eval_tasks,
+            num_easy=10,
+            num_medium=20,
+            num_hard=25,
+            seed=2026,
+        )
+        self.assertEqual(len(grpo_tasks), 55)
+        eval_sigs = {task_leakage_signature(t) for t in eval_tasks}
+        eval_queries = {t.query for t in eval_tasks}
+        for t in grpo_tasks:
+            self.assertEqual(t.split, "train")
+            self.assertNotIn(task_leakage_signature(t), eval_sigs)
+            self.assertNotIn(t.query, eval_queries)
 
 
 if __name__ == "__main__":

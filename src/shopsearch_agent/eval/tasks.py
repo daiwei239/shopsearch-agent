@@ -421,6 +421,88 @@ def generate_tasks(
     return train_tasks + eval_tasks
 
 
+def task_leakage_signature(task: ShoppingTask) -> tuple:
+    """Signature used to prevent train-eval leakage even under shifted budgets."""
+    return (
+        task.difficulty,
+        task.user_id,
+        tuple(sorted(task.constraints.categories)),
+        tuple(sorted(task.constraints.required_tags)),
+        tuple(sorted(task.reference_solution["recommended_product_ids"])),
+    )
+
+
+def generate_grpo_train_tasks(
+    conn: sqlite3.Connection,
+    eval_tasks: list[ShoppingTask],
+    num_easy: int = 60,
+    num_medium: int = 240,
+    num_hard: int = 300,
+    seed: int = 2026,
+) -> list[ShoppingTask]:
+    """Generate a larger strictly train-only GRPO task set with zero eval leakage."""
+    from .verifier import verify_recommendation
+
+    rng = random.Random(seed)
+    products, coupons, users, notes_by_product = _load_catalog_state(conn)
+
+    excluded_sigs = {task_leakage_signature(t) for t in eval_tasks}
+    excluded_queries = {t.query for t in eval_tasks}
+
+    plan = (["easy"] * num_easy) + (["medium"] * num_medium) + (["hard"] * num_hard)
+    rng.shuffle(plan)
+    total = len(plan)
+    max_attempts = max(total * 80, 10000)
+
+    tasks: list[ShoppingTask] = []
+    seen_sigs: set[tuple] = set()
+    attempts = 0
+    idx = 1
+    for diff in plan:
+        created = None
+        while created is None and attempts < max_attempts:
+            attempts += 1
+            tid = f"GRPO_TRAIN_{idx:03d}"
+            cand = _make_single_task(
+                conn, rng, tid, "train", diff, products, coupons, users, notes_by_product
+            )
+            if cand is None:
+                continue
+            if task_leakage_signature(cand) in excluded_sigs:
+                continue
+            if cand.query in excluded_queries:
+                continue
+            sig = (
+                cand.difficulty,
+                cand.user_id,
+                tuple(sorted(cand.constraints.categories)),
+                tuple(sorted(cand.constraints.required_tags)),
+                cand.constraints.max_budget,
+                tuple(sorted(cand.reference_solution["recommended_product_ids"])),
+            )
+            if sig in seen_sigs:
+                continue
+            ref_rec = AgentRecommendation(
+                recommended_product_ids=cand.reference_solution["recommended_product_ids"],
+                applied_coupon_ids=cand.reference_solution["applied_coupon_ids"],
+                cited_note_ids=cand.reference_solution["cited_note_ids"],
+                reported_final_price=cand.reference_solution["reported_final_price"],
+                rationale="reference_solution",
+            )
+            res = verify_recommendation(conn, cand, ref_rec)
+            if res.passed:
+                seen_sigs.add(sig)
+                created = cand
+                idx += 1
+        if created is None:
+            raise RuntimeError(
+                f"Failed to generate solvable non-leaking {diff} GRPO task "
+                f"(generated {len(tasks)}/{total}, attempts={attempts})"
+            )
+        tasks.append(created)
+    return tasks
+
+
 def save_tasks_jsonl(tasks: list[ShoppingTask], path: str | Path) -> None:
     """Save tasks to UTF-8 JSONL file."""
     target = Path(path)
